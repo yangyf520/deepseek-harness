@@ -299,6 +299,12 @@
     - id: wiki-tools
       name: '@deepseek-ai/dsh-tool-wiki-tools'
 
+    # Database tools (db_query, db_tables, db_schema) over `DATABASE_URL`. With
+    # the variable unset the row still loads and registers no tools, so the
+    # deployment carries no database configuration of its own.
+    - id: tool-db
+      name: '@deepseek-ai/dsh-tool-db'
+
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.
     - id: ui-sidebar-documentpreview
