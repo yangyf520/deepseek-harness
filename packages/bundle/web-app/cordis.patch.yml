@@ -291,6 +291,10 @@
     - id: office-to-pdf
       name: '@deepseek-ai/dsh-office-to-pdf'
 
+    # Document tools: convert .docx into workspace artifacts next to the source.
+    - id: document-tools
+      name: '@deepseek-ai/dsh-tool-document-tools'
+
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.
     - id: ui-sidebar-documentpreview
