@@ -356,6 +356,10 @@
     - id: document-tools
       name: '@deepseek-ai/dsh-tool-document-tools'
 
+    # Wiki tools: read or write the configured reference-document directory.
+    - id: wiki-tools
+      name: '@deepseek-ai/dsh-tool-wiki-tools'
+
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.
     - id: ui-sidebar-documentpreview
