@@ -366,6 +366,11 @@
     - id: tool-db
       name: '@deepseek-ai/dsh-tool-db'
 
+    # Shell git gate on `tools/pre-execute`: denies git init and force-push,
+    # blocks push to protected branches, and asks before any other push.
+    - id: git-guard
+      name: '@deepseek-ai/dsh-git-guard'
+
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.
     - id: ui-sidebar-documentpreview
