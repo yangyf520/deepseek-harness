@@ -25,7 +25,11 @@ const config = Config({
 })
 const fixture = fileURLToPath(new URL('./fixtures/negotiation-lifecycle.mjs', import.meta.url))
 
-async function connection(factory: () => Transport, retry: boolean) {
+async function connection(
+  factory: () => Transport,
+  retry: boolean,
+  versionNegotiation: 'auto' | 'legacy' = 'auto',
+) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt)
@@ -42,7 +46,7 @@ async function connection(factory: () => Transport, retry: boolean) {
     return transport
   })
   const status = new McpStatusCell(() => {})
-  const handle = startConnection(ctx, config, resolveReconnectPolicy({
+  const handle = startConnection(ctx, { ...config, versionNegotiation }, resolveReconnectPolicy({
     enabled: retry, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 3,
   }, 'fixture'), status)
   onTestFinished(async () => {
@@ -51,7 +55,7 @@ async function connection(factory: () => Transport, retry: boolean) {
   return { ...handle, errors, warns, transports, status }
 }
 
-async function stdioFixture() {
+async function stdioFixture(versionNegotiation: 'auto' | 'legacy' = 'auto') {
   const root = await mkdtemp(join(tmpdir(), 'dsh-mcp-negotiation-'))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const eventsPath = join(root, 'events.jsonl')
@@ -61,7 +65,7 @@ async function stdioFixture() {
     .split('\n').filter(Boolean).map(line => JSON.parse(line) as { event: string; pid: number; previousAlive?: boolean })
   const handle = await connection(() => new StdioClientTransport({
     command: process.execPath, args: [fixture, eventsPath, releasePath], env: {},
-  }), false)
+  }), false, versionNegotiation)
   return { handle, events, release: () => writeFile(releasePath, '') }
 }
 
@@ -90,6 +94,17 @@ describe('SDK negotiation lifecycle', () => {
     expect(starts).toHaveLength(1)
     for (const item of starts) expect(() => process.kill(item.pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
     expect(handle.errors).toEqual([])
+  })
+
+  it('handshakes without a probe when the config selects the legacy mode', async () => {
+    const { handle, events } = await stdioFixture('legacy')
+    await vi.waitFor(async () => {
+      expect((await events()).some(item => item.event === 'initialize')).toBe(true)
+    }, { timeout: 15_000 })
+    expect((await events()).some(item => item.event === 'server/discover')).toBe(false)
+    expect(await handle.ready).toEqual({})
+    expect(handle.errors).toEqual([])
+    await handle.dispose()
   })
 
   it('retries failed HTTP probes without waiting for a Client close event', async () => {

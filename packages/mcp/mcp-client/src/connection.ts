@@ -282,7 +282,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   async function connectGeneration(): Promise<void> {
     if (isStopped()) return
     const client = new Client({ name: 'dsh-mcp-client', version: '0.0.1' }, {
-      capabilities: {}, versionNegotiation: { mode: 'auto' },
+      capabilities: {}, versionNegotiation: { mode: config.versionNegotiation },
       listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => { void refreshTools() } } },
     })
     const record: Generation = { wire: new McpGeneration(client, config.closeTimeoutMs, error => diagnostic(error, 'cleanup')) }
