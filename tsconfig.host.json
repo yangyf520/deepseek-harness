@@ -590,6 +590,7 @@
     { "path": "./packages/lsp/lsp" },
     { "path": "./packages/lsp/lsp-stdio" },
     { "path": "./packages/lsp/tool-lsp" },
+    { "path": "./packages/audit/audit-review" },
     { "path": "./packages/db/tool-db" },
     { "path": "./packages/guard/git-guard" },
     { "path": "./packages/tools/document-tools" },

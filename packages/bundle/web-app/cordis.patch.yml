@@ -317,6 +317,8 @@
     # Wiki tools: read or write the configured reference-document directory.
     - id: wiki-tools
       name: '@deepseek-ai/dsh-tool-wiki-tools'
+    - id: audit-review
+      name: '@deepseek-ai/dsh-audit-review'
 
     # Database tools (db_query, db_tables, db_schema) over `DATABASE_URL`. With
     # the variable unset the row still loads and registers no tools, so the
@@ -328,6 +330,11 @@
     # blocks push to protected branches, and asks before any other push.
     - id: git-guard
       name: '@deepseek-ai/dsh-git-guard'
+
+    # The audit turn-tail card and right Sidebar review pane; reads the
+    # audit-review projection and calls its decide/apply remotes.
+    - id: ui-audit-review
+      name: '@deepseek-ai/dsh-client-ui-audit-review'
 
     # The right Sidebar's document tab: bounded file reads with selectable
     # Markdown, code, HTML, PDF, Office, and plain-text renderers.

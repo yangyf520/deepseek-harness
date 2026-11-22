@@ -46,6 +46,7 @@ import * as ToolSubagentControl from '@deepseek-ai/dsh-tool-subagent-control'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import ActionCards from '@deepseek-ai/dsh-action-cards'
 import RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
+import { AuditReviewService } from '@deepseek-ai/dsh-audit-review'
 import * as SkillFileSystem from '@deepseek-ai/dsh-skill-filesystem'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolAskUser from '@deepseek-ai/dsh-tool-ask-user'
@@ -255,6 +256,20 @@ const TOOL_PACKAGES: ToolPackage[] = [
         mode: 'launch', model: { modelName: 'openai/gpt-5.4-mini', apiKey: 'catalog-placeholder' },
       })
     },
+  },
+  {
+    pkg: '@deepseek-ai/dsh-audit-review',
+    dir: 'audit-review',
+    source: 'packages/audit/audit-review/src/index.ts',
+    requires: ['ctx.tools', 'ctx.fs', 'ctx.sandboxPolicy', 'ctx.sessionProjections', 'a running session for execution'],
+    writes: ['tool/call', 'audit/write', 'audit/apply', 'audit/decide', 'audit/replacements', 'tool/result'],
+    async mount(ctx) {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SandboxPolicy)
+      await ctx.plugin(AuditReviewService)
+    },
+    note:
+      'Composed by the Personalized recommendations web bundle; a deployment without the audit-review plugin never declares the tool.',
   },
   {
     pkg: '@deepseek-ai/dsh-action-cards',
