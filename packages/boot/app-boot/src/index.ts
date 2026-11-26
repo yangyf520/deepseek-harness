@@ -942,6 +942,8 @@ const FIBER_DISPOSED = 4 as FiberState.DISPOSED
  * The list is global rather than profile metadata. Missing or disabled ids do
  * not affect startup; an enabled listed entry must activate. The list covers
  * shared Agent execution, application endpoints, and Web bootstrap/transport.
+ * `auth-tenant` is listed because its guards mount only after every service it
+ * isolates on resolves: a pending mount would otherwise serve without them.
  */
 const requiredStartupEntryIds = new Set<string>([
   'agent-loop',
@@ -951,6 +953,7 @@ const requiredStartupEntryIds = new Set<string>([
   'web-runtime',
   'modules',
   'connection',
+  'auth-tenant',
   'headless-runner',
   'acp',
   'sdk-jsonrpc-server',

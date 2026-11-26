@@ -20,7 +20,6 @@ import { credentialKeyScope } from '@deepseek-ai/dsh-credentials'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-tools'
-import { tenantOfWorkspace } from '@deepseek-ai/dsh-home-paths'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   browserAuthorize, deviceAuthorize, endpoints, grantKey, pkce, pollDevice, requestSignal, GRANT_SCOPE,
@@ -130,14 +129,15 @@ interface GatewayReport {
  * seam reports; a session created outside one — a resume or attach — starts with
  * no ambient tenant, so its workspace path names it.
  * @param ctx - plugin context carrying the tenant scope seam.
- * @param agent - session whose tenant is resolved.
+ * @param agent - session whose tenant is resolved; absent when the call runs no session.
  * @returns the tenant id, or `undefined` when neither source names one.
  */
-function tenantOf(ctx: Context, agent: Agent): string | undefined {
-  const current = ctx.get('tenantScope')?.tenantId()
+function tenantOf(ctx: Context, agent?: Agent): string | undefined {
+  const scope = ctx.get('tenantScope')
+  const current = scope?.tenantId()
   if (current !== undefined) return current
-  const cwd = agent.session.header.cwd
-  return cwd === undefined ? undefined : tenantOfWorkspace(cwd)
+  const cwd = agent?.session.header.cwd
+  return cwd === undefined ? undefined : scope?.ownerOf(cwd)
 }
 
 /**
@@ -435,7 +435,7 @@ export function apply(ctx: Context, config: Config): void {
       },
     },
     async execute(_args, exec) {
-      const tenantId = exec.agent === undefined ? ctx.get('tenantScope')?.tenantId() : tenantOf(ctx, exec.agent)
+      const tenantId = tenantOf(ctx, exec.agent)
       if (tenantId === undefined) return { connected: false, servers: [] }
       const tokens = await reconcile(tenantId, exec.signal)
       if (tokens !== undefined) return report(tenantId)

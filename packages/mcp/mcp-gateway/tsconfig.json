@@ -30,9 +30,6 @@
       "path": "../../credentials/credentials"
     },
     {
-      "path": "../../util/home-paths"
-    },
-    {
       "path": "../mcp-client"
     }
   ]

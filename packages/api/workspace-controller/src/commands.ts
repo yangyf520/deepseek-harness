@@ -1,6 +1,7 @@
 /** Workspace command implementation and stable Remote failure mapping. */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import {
   WorkspaceActiveSessionError,
@@ -11,6 +12,7 @@ import {
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
+import { CallerCorpus } from './corpus.ts'
 import { workspaceView } from './feed.ts'
 import type {
   WorkspaceArchiveSessionRequest,
@@ -34,8 +36,22 @@ import type {
 export class WorkspaceCommands {
   private operationTail = Promise.resolve()
 
-  /** @param ctx - Host context containing the Workspace registry. */
-  constructor(private readonly ctx: Context) {}
+  /**
+   * @param ctx - Host context containing the Workspace registry.
+   * @param corpus - caller narrowing of the registry-global Session lists.
+   */
+  constructor(private readonly ctx: Context, private readonly corpus: CallerCorpus) {}
+
+  /**
+   * Keep the part of a registry-global Session list the caller's corpus holds.
+   * Pin and archive sets are Host-wide, so their complete answer names Sessions
+   * this caller may neither see nor address.
+   * @param sessionIds - the registry-global set after this call.
+   * @returns the ids the caller may be told about, in registry order.
+   */
+  private visibleSessions(sessionIds: readonly SessionId[]): SessionId[] {
+    return sessionIds.filter(sessionId => this.corpus.holdsSession(sessionId))
+  }
 
   /**
    * Create or resolve one Workspace over an existing directory.
@@ -107,7 +123,7 @@ export class WorkspaceCommands {
   /**
    * Move one Workspace within the durable registry order.
    * @param request - moved Workspace and optional anchor.
-   * @returns the complete resulting Workspace order.
+   * @returns the caller's part of the resulting Workspace order.
    */
   async insertBefore(request: WorkspaceInsertBeforeRequest): Promise<WorkspaceOrderValue> {
     try {
@@ -117,7 +133,7 @@ export class WorkspaceCommands {
           ? undefined
           : WorkspaceId(request.beforeWorkspaceId),
       )
-      return { workspaceIds: [...workspaceIds] }
+      return { workspaceIds: workspaceIds.filter(workspaceId => this.corpus.holdsWorkspace(workspaceId)) }
     } catch (error) {
       if (!(error instanceof WorkspaceOrderInvalidError)) throw error
       throw workspaceNotFound(error.workspaceId)
@@ -157,7 +173,7 @@ export class WorkspaceCommands {
    * `workspace/session-active` with the activity the registry's providers
    * reported; with it, the providers stop that work first.
    * @param request - Session identity to archive and whether to stop its work.
-   * @returns the complete resulting archive set.
+   * @returns the caller's part of the resulting archive set.
    */
   async archiveSession(request: WorkspaceArchiveSessionRequest): Promise<WorkspaceArchiveValue> {
     try {
@@ -179,7 +195,7 @@ export class WorkspaceCommands {
       }
       throw error
     }
-    return { archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds] }
+    return { archivedSessionIds: this.visibleSessions([...this.ctx.workspaceRegistry.archivedSessionIds]) }
   }
 
   /**
@@ -187,17 +203,17 @@ export class WorkspaceCommands {
    * archived is not an error: the call is idempotent, so a lost race with
    * another surface resolves as a no-op.
    * @param request - Session identity to unarchive.
-   * @returns the complete resulting archive set.
+   * @returns the caller's part of the resulting archive set.
    */
   async unarchiveSession(request: WorkspaceUnarchiveSessionRequest): Promise<WorkspaceArchiveValue> {
     await this.ctx.workspaceRegistry.unarchiveSession(request.sessionId)
-    return { archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds] }
+    return { archivedSessionIds: this.visibleSessions([...this.ctx.workspaceRegistry.archivedSessionIds]) }
   }
 
   /**
    * Add one known unarchived Session to the registry-global pin set.
    * @param request - Session identity to pin.
-   * @returns the complete resulting pin set, most recently pinned first.
+   * @returns the caller's part of the resulting pin set, most recently pinned first.
    */
   async pinSession(request: WorkspacePinSessionRequest): Promise<WorkspacePinValue> {
     try {
@@ -211,7 +227,7 @@ export class WorkspaceCommands {
       }
       throw error
     }
-    return { pinnedSessionIds: [...this.ctx.workspaceRegistry.pinnedSessionIds] }
+    return { pinnedSessionIds: this.visibleSessions([...this.ctx.workspaceRegistry.pinnedSessionIds]) }
   }
 
   /**
@@ -219,11 +235,11 @@ export class WorkspaceCommands {
    * pinned is not an error: the call is idempotent, so a lost race with
    * another surface resolves as a no-op.
    * @param request - Session identity to unpin.
-   * @returns the complete resulting pin set, most recently pinned first.
+   * @returns the caller's part of the resulting pin set, most recently pinned first.
    */
   async unpinSession(request: WorkspaceUnpinSessionRequest): Promise<WorkspacePinValue> {
     await this.ctx.workspaceRegistry.unpinSession(request.sessionId)
-    return { pinnedSessionIds: [...this.ctx.workspaceRegistry.pinnedSessionIds] }
+    return { pinnedSessionIds: this.visibleSessions([...this.ctx.workspaceRegistry.pinnedSessionIds]) }
   }
 
   private requireWorkspace(workspaceId: WorkspaceId): Workspace {

@@ -1,0 +1,27 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../auth-gate" },
+    { "path": "../../api/gateway/tsconfig.host.json" },
+    { "path": "../../api/session-controller/tsconfig.host.json" },
+    { "path": "../../api/workspace-controller/tsconfig.host.json" },
+    { "path": "../../client/connection/tsconfig.host.json" },
+    { "path": "../../typert/protocol" },
+    { "path": "../../util/home-paths" },
+    { "path": "../../core/tools" },
+    { "path": "../../core/session" },
+    { "path": "../../session-query/session-query" },
+    { "path": "../../session-query/session-query-sqlite" },
+    { "path": "../../session/working-directory" },
+    { "path": "../../fs/fs" },
+    { "path": "../../fs/fs-sandbox" },
+    { "path": "../../workspace/workspace" },
+    { "path": "../directory-picker" },
+    { "path": "../directory-picker-browse" }
+  ]
+}

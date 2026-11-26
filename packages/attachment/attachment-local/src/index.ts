@@ -1,5 +1,6 @@
 /** Local durable attachment backend rooted below `DSH_HOME`. @module @deepseek-ai/dsh-attachment-local */
 
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -163,22 +164,76 @@ export class LocalAttachmentStore extends AttachmentStore {
       .default(DEFAULT_IMAGE_COMPRESSION_CONCURRENCY),
   })
 
-  /** Absolute versioned storage root. */
-  readonly root: string
+  /** Absolute versioned storage root shared by every tenant when none is named. */
+  readonly sharedRoot: string
+  /**
+   * Nest one shared root below the calling tenant.
+   * @param base - absolute shared storage root.
+   * @returns the tenant's own root, or `base` when no tenant provider names one.
+   */
+  private scoped(base: string): string {
+    const tenant = this.tenantSegment()
+    return tenant === undefined ? base : join(base, tenant)
+  }
+
+  /**
+   * Storage root for the calling tenant. Tenants share one Host process and one
+   * content-addressed object store, so an unscoped digest resolves to whichever
+   * tenant stored it first. Nesting each tenant below {@link sharedRoot} keeps one
+   * object per tenant. A Host that mounts no tenant provider names no tenant and
+   * keeps {@link sharedRoot}, which is the single-user layout.
+   */
+  get root(): string {
+    return this.scoped(this.sharedRoot)
+  }
   readonly imageLimits: ImageAttachmentLimits
   /** Resolved provider-independent normalization policy. */
   readonly normalizationPolicy: Readonly<NormalizationPolicy>
   /** Resolved instance-level compression limit. */
   readonly imageCompressionConcurrency: number
-  private readonly cacheRoot: string
+  private readonly sharedCacheRoot: string
+  /** Cache root for the calling tenant, scoped like {@link root}. */
+  private get cacheRoot(): string {
+    return this.scoped(this.sharedCacheRoot)
+  }
   private readonly compression: CompressionLimiter
   private readonly requestInflight = new Map<string, SharedRequest<RequestImageAttachment>>()
+
+  /**
+   * Name the tenant the calling request belongs to.
+   * @returns the tenant id, or `undefined` when no tenant provider names one.
+   */
+  private tenantSegment(): string | undefined {
+    // oxlint-disable-next-line typescript/no-unsafe-assignment -- a sibling plugin provides this seam.
+    const scope: { tenantId(): string | undefined } | undefined = this.ctx.get('tenantScope')
+    return scope?.tenantId()
+  }
+
+  /**
+   * Storage roots a read may resolve against, tenant store first. Objects written
+   * before per-tenant nesting stay in {@link sharedRoot}, and a released Session
+   * log names them by digest alone, so they must stay readable.
+   */
+  private get readRoots(): readonly string[] {
+    const root = this.root
+    return root === this.sharedRoot ? [root] : [root, this.sharedRoot]
+  }
+
+  /**
+   * Pick the storage root that holds one object for a read.
+   * @param path - absolute object path below a candidate root.
+   * @returns the first candidate holding the object, or {@link root} when none does.
+   */
+  private readRoot(path: (root: string) => string): string {
+    for (const candidate of this.readRoots) if (existsSync(path(candidate))) return candidate
+    return this.root
+  }
 
   constructor(ctx: Context, config: Config) {
     super(ctx)
     const dshHome = resolveDshHome(config.dshHome)
-    this.root = join(dshHome, 'attachments', 'v1')
-    this.cacheRoot = dshCachePath({ dshHome }, 'attachments')
+    this.sharedRoot = join(dshHome, 'attachments', 'v1')
+    this.sharedCacheRoot = dshCachePath({ dshHome }, 'attachments')
     this.imageLimits = Object.freeze({
       maxImageBytes: config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
       maxImagesPerMessage: config.maxImagesPerMessage ?? DEFAULT_MAX_IMAGES_PER_MESSAGE,
@@ -226,11 +281,11 @@ export class LocalAttachmentStore extends AttachmentStore {
   }
 
   async readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment> {
-    return readImageFile(this.root, ref, signal)
+    return readImageFile(this.readRoot(root => normalizedImagePath(root, ref)), ref, signal)
   }
 
   override imageHostPath(ref: ImageAttachmentRef): string {
-    return normalizedImagePath(this.root, ref)
+    return normalizedImagePath(this.readRoot(root => normalizedImagePath(root, ref)), ref)
   }
 
   override async saveFile(input: SaveFileAttachment): Promise<FileAttachmentRef> {
@@ -242,11 +297,11 @@ export class LocalAttachmentStore extends AttachmentStore {
   }
 
   override readFileStream(ref: FileAttachmentRef, signal?: AbortSignal): AsyncIterable<Uint8Array> {
-    return readFileStreamVerbatim(this.root, ref, signal)
+    return readFileStreamVerbatim(this.readRoot(root => storedFilePath(root, ref)), ref, signal)
   }
 
   override fileHostPath(ref: FileAttachmentRef): string {
-    return storedFilePath(this.root, ref)
+    return storedFilePath(this.readRoot(root => storedFilePath(root, ref)), ref)
   }
 
   override async readImageRequest(

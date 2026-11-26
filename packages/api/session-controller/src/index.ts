@@ -79,6 +79,20 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /**
+ * Caller-directory scope a deployment mounts to keep its callers' Session
+ * corpora apart. The isolation plugin declares and provides it; this package
+ * reads only the one answer a live-state stream needs.
+ */
+interface CallerDirectoryScope {
+  /**
+   * Whether the calling request may see one directory.
+   * @param path - absolute directory a Session is rooted at.
+   * @returns true when the caller's corpus holds it.
+   */
+  visible(path: string): boolean
+}
+
+/**
  * Extract the Session resource from an ID or a history address.
  *
  * Registers as the `session` kind default, so it applies to every Remote method of
@@ -620,28 +634,50 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Stream a complete live-control baseline followed by replacement frames.
+   * Stream a complete live-control baseline followed by replacement frames. A
+   * deployment that mounts a caller-directory scope withholds the frames whose
+   * Session sits outside the caller's corpus, because the control state is
+   * Host-wide.
    * @param signal - cancellation owned by the Remote stream carrier.
    * @returns one complete baseline followed by live replacement frames.
    */
   @Remote({ mode: 'stream' })
   async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame> {
+    const admits = (sessionId: SessionId): boolean =>
+      this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId }) && this.corpusHolds(sessionId)
     for await (const frame of this.controlState.control(signal)) {
       switch (frame.type) {
         case 'baseline': {
           const projections = Object.fromEntries(Object.entries(frame.value.projections)
-            .filter(([sessionId]) => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId as SessionId })))
+            .filter(([sessionId]) => admits(sessionId as SessionId)))
           yield { type: 'baseline', value: { ...frame.value, projections } }
           break
         }
         case 'projection':
-          if (this.ctx.remoteAccess.allows({ kind: 'session', id: frame.sessionId })) yield frame
+          if (admits(frame.sessionId)) yield frame
           break
         /* v8 ignore next -- closed control-frame union. */
         default:
           assertNever(frame)
       }
     }
+  }
+
+  /**
+   * Whether the calling reader's directory corpus holds one live Session. The
+   * control stream names every Session the Host runs, so a deployment whose
+   * callers keep separate roots withholds the rows outside the caller. A Host
+   * that mounts no caller-directory scope keeps every row, which is the
+   * single-caller behavior.
+   * @param sessionId - Session named by one control frame.
+   * @returns true when no scope narrows the corpus or it holds the Session directory.
+   */
+  private corpusHolds(sessionId: SessionId): boolean {
+    // oxlint-disable-next-line typescript/no-unsafe-assignment -- tenantScope is declared by the isolation plugin.
+    const scope: CallerDirectoryScope | undefined = this.ctx.get('tenantScope')
+    if (scope === undefined) return true
+    const cwd = this.ctx.sessions.get(sessionId)?.header.cwd
+    return cwd === undefined || scope.visible(cwd)
   }
 }
 

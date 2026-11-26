@@ -19,15 +19,26 @@
     personaPrefix: >-
       You are a coding agent powered by the {{model}} model.
 
-# Full-text session search is opt-in (the base row's `openAt: never`). This
-# restatement keeps the Web values on one ephemeral in-memory index; a
-# deployment enabling content search overrides `openAt` to `first-search` in a
-# later patch layer, which defers the node:sqlite import and in-memory handle
-# to the first search so startup stays quiet.
+# Multi-tenant isolation is the default for this bundle and one switch:
+# `DSH_MULTI_TENANT=false` turns it off. A deployment that sets nothing gets the
+# tenant fence, because a forgotten variable must not silently serve every tenant's
+# files to every signed-in user. Off, this bundle is a single-user Web app (login
+# via auth-gate channels stays available); on, the `auth-tenant` row below takes
+# over the shared `fs` and `sessionQuery` slots, so both base rows give way — each
+# is a single slot, and mounting both providers fails the load.
+# Full-text session search is opt-in (the base row's `openAt: never`). The
+# tenant row serves the same engine behind the caller's tenant scope:
+# `sessionQuery` must withhold another tenant's Sessions. A deployment enabling
+# content search overrides `openAt` to `first-search` in a later patch layer,
+# which defers the node:sqlite import and in-memory handle to the first search
+# so startup stays quiet.
 - id: session-query-sqlite
-  config:
-    path: ':memory:'
-    openAt: never
+  disabled: !!js process.env.DSH_MULTI_TENANT !== 'false'
+
+# `auth-tenant` supplies `ctx.fs` with the tenant read fence; the base write
+# fence cannot coexist with it in the single `fs` slot.
+- id: fs-sandbox
+  disabled: !!js process.env.DSH_MULTI_TENANT !== 'false'
 
 # ── web-only host rows, the transport layer, and the browser roster ─────────
 
@@ -106,8 +117,20 @@
     # Resolve bind host, SSH launch, and display once at boot, then mount the
     # matching dual-face directory picker. Mount -native or -browse directly in
     # an overlay to pin the interaction.
+    # Under multi-tenant the adaptive chooser gives way: `auth-tenant` supplies a
+    # browse backend pinned to each caller's tenant root as the single
+    # `ctx.directoryPicker`, and the browse client surface below drives it, so a
+    # native host chooser (which reaches the whole filesystem) is never mounted.
     - id: directory-picker
       name: '@deepseek-ai/dsh-host-directory-picker-auto'
+      disabled: !!js process.env.DSH_MULTI_TENANT !== 'false'
+
+    # The in-app directory browser surface, mounted only in multi-tenant mode
+    # where the adaptive chooser is off: it occupies ui-workspace's directory-flow
+    # hole and calls the tenant browse backend's `list`/`createDirectory`.
+    - id: ui-directory-picker-browse
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
+      disabled: !!js process.env.DSH_MULTI_TENANT === 'false'
 
     # Read-only projection of current Loader entries for trusted client RPCs.
     - id: plugin-inventory
@@ -283,6 +306,29 @@
         adminUsers: !!js process.env.SUPER_ADMIN_USERS?.split(',').map(s => s.trim()).filter(Boolean) ?? []
         identitySecret: !!js process.env.DSH_IDENTITY_SECRET
 
+    # Multi-tenant isolation: tenant context propagation, the tenant-narrowed
+    # `ctx.fs` and `sessionQuery` providers, system prompt injection, and tool
+    # guards (role gates plus the escaping-path check). Reads the request identity
+    # from auth-gate's `authIdentity` seam. Mounted unless `DSH_MULTI_TENANT=false`;
+    # the two base rows it replaces are disabled at the top of this patch under the
+    # same condition. The Session index values are the base row's, which this entry
+    # serves instead.
+    - id: auth-tenant
+      name: '@deepseek-ai/dsh-host-auth-tenant'
+      disabled: !!js process.env.DSH_MULTI_TENANT === 'false'
+      inject: [authIdentity, systemPrompt]
+      config:
+        sessionQuery:
+          path: ':memory:'
+          openAt: never
+        memberMcpServers: !!js process.env.MEMBER_MCP_SERVERS?.split(',').map(s => s.trim()).filter(Boolean) ?? []
+        # The replaced base row carried no filesystem config either, so both
+        # defaults (`cwd`, `diffBasisMaxBytes`) stay in force.
+        fs: {}
+        # The tenant browse picker's listing bound; the empty object keeps the
+        # browse backend's own default (1000 entries per level).
+        directoryPicker: {}
+
     # Raw Blob and ReadableStream uploads run independently of Connection's
     # RPC and generation service.
     - id: file-upload
@@ -330,11 +376,9 @@
     - id: office-to-pdf
       name: '@deepseek-ai/dsh-office-to-pdf'
 
-    # Document tools: convert .docx into workspace artifacts next to the source.
+    # Document and wiki tools (shared by audit-review and other plugins)
     - id: document-tools
       name: '@deepseek-ai/dsh-tool-document-tools'
-
-    # Wiki tools: read or write the configured reference-document directory.
     - id: wiki-tools
       name: '@deepseek-ai/dsh-tool-wiki-tools'
     - id: audit-review
@@ -342,9 +386,11 @@
 
     # Database tools (db_query, db_tables, db_schema) over `DATABASE_URL`. With
     # the variable unset the row still loads and registers no tools, so the
-    # deployment carries no database configuration of its own.
+    # deployment carries no database configuration of its own. Disabled here so
+    # the local database tools do not compete with the enterprise data gateway.
     - id: tool-db
       name: '@deepseek-ai/dsh-tool-db'
+      disabled: true
 
     # Shell git gate on `tools/pre-execute`: denies git init and force-push,
     # blocks push to protected branches, and asks before any other push.

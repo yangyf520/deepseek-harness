@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type {
   ConnectionRpcAttachment,
@@ -83,6 +84,56 @@ export type {
   TypertRemoteEventSource,
 } from './types.ts'
 export type { RemoteEventHostInfo } from './stream-protocol.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Wrap one Remote stream's iteration in caller-supplied context, such as the
+     * request-scoped tenant its upgrade request identifies. The WebSocket
+     * carrier runs a stream outside any HTTP request, so a filter that reads a
+     * request-derived context sees nothing until a listener resumes the stream
+     * inside it.
+     * @param stream - the opened stream and the upgrade request that admitted it.
+     * @param next - delegate to the next listener or the opened stream itself.
+     * @mode waterfall
+     */
+    'gateway/stream-iterate'(
+      stream: {
+        /** The stream the Remote method produced. */
+        readonly source: AsyncIterable<unknown>
+        /** Upgrade request that admitted the socket carrying this stream. */
+        readonly upgrade: IncomingMessage
+      },
+      next: () => AsyncIterable<unknown>,
+    ): AsyncIterable<unknown>
+    /**
+     * Admit one Remote call before its receiver Context resolves. Listeners see
+     * the resources the validated arguments name, so a caller scope can refuse a
+     * call that addresses something outside it before the Host activates anything
+     * on its side. A listener refuses by throwing a `RemoteError`, which reaches
+     * the caller as that error; the Gateway's own access policy runs afterwards.
+     * @param call - endpoint, touched resources, validated arguments, calling Peer,
+     *   and the carrier request when a transport opened the call.
+     * @param next - delegate to the remaining listeners and admit the call.
+     * @mode waterfall
+     */
+    'gateway/call'(
+      call: {
+        /** Canonical `<namespace>/<method>` endpoint. */
+        readonly endpoint: string
+        /** Resources the arguments touch; `undefined` when they name them invalidly. */
+        readonly resources: readonly RemoteAccessResource[] | undefined
+        /** Arguments as their Typert codecs validated them. */
+        readonly args: Readonly<Record<string, unknown>>
+        /** Peer the call speaks for. */
+        readonly peer: PeerScope
+        /** HTTP request or WebSocket upgrade that carried the call, absent in-process. */
+        readonly carrier: IncomingMessage | undefined
+      },
+      next: () => Promise<void>,
+    ): Promise<void>
+  }
+}
 
 interface GatewayErrorOptions {
   readonly cause?: unknown
@@ -223,7 +274,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   /** Carrier adapter shared by the WebSocket mux and local Host transports. */
   readonly wireStream: TypertGatewayWireStream = {
     open: (endpoint, payload, uplink, peer, signal) =>
-      this.openWireStream(endpoint, payload, uplink, peer, signal, new AbortController()),
+      this.openWireStream(endpoint, payload, uplink, peer, signal, new AbortController(), undefined, undefined),
     failure: error => rpcError(error),
   }
 
@@ -255,8 +306,8 @@ export class TypertGatewayService extends Service implements TypertGateway {
     ctx.inject(['connection', 'webServer'], (webCtx) => {
       const listen = (): void => {
         const mux = new RemoteStreamMuxServer(
-          (endpoint, payload, uplink, peer, control, window) =>
-            this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window),
+          (endpoint, payload, uplink, peer, control, window, upgrade) =>
+            this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window, upgrade),
           this.wireStream.failure,
           {
             heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
@@ -458,8 +509,10 @@ export class TypertGatewayService extends Service implements TypertGateway {
    * `control` belongs to the logical stream: a rejected uplink item aborts it
    * with the Remote failure as the reason so the carrier delivers that failure.
    */
-  private async openStream(request: InvokeRemoteRequest, control: AbortController): Promise<AsyncIterable<unknown>> {
-    const prepared = await this.prepareInvocation(request, control)
+  private async openStream(
+    request: InvokeRemoteRequest, control: AbortController, carrier?: IncomingMessage,
+  ): Promise<AsyncIterable<unknown>> {
+    const prepared = await this.prepareInvocation(request, control, carrier)
     if (prepared.descriptor.mode === undefined) {
       await prepared.invocation.close()
       throw new TypertGatewayError(
@@ -530,15 +583,32 @@ export class TypertGatewayService extends Service implements TypertGateway {
     signal: AbortSignal,
     control: AbortController,
     uplinkWindow?: RemoteInvocation['uplinkWindow'],
+    upgrade?: IncomingMessage,
   ): Promise<AsyncIterable<unknown>> {
     if (endpoint === REMOTE_EVENT_STREAM_ENDPOINT) {
       // A Gateway-owned stream reads no uplink: releasing it now keeps its items out of the bounded inbox.
       releaseUplink(uplink)
       assertPeerLive(peer, endpoint)
       requireInteractions(peer, endpoint)
-      return this.openRemoteEvents(payload, signal, peer)
+      return this.iterateInCarrierContext(this.openRemoteEvents(payload, signal, peer), upgrade)
     }
-    return this.openStream({ ...remoteRequest(endpoint, payload, signal, peer), uplink, uplinkWindow }, control)
+    const opened = await this.openStream({ ...remoteRequest(endpoint, payload, signal, peer), uplink, uplinkWindow }, control, upgrade)
+    return this.iterateInCarrierContext(opened, upgrade)
+  }
+
+  /**
+   * Let every listener resume a wire-carried stream inside its own context.
+   * `upgrade` is absent for an in-process carrier, which needs no request context.
+   * @param source - the stream the Remote method produced.
+   * @param upgrade - upgrade request that admitted the socket, when one carried the stream.
+   * @returns the iterable the Client reads.
+   */
+  private iterateInCarrierContext(
+    source: AsyncIterable<unknown>,
+    upgrade: IncomingMessage | undefined,
+  ): AsyncIterable<unknown> {
+    if (upgrade === undefined) return source
+    return this.ctx.waterfall('gateway/stream-iterate', { source, upgrade }, () => source)
   }
 
   private async *openRemoteEvents(
@@ -793,6 +863,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   private async prepareInvocation(
     request: InvokeRemoteRequest,
     control: AbortController,
+    carrier?: IncomingMessage,
   ): Promise<PreparedInvocation> {
     const endpoint = endpointOf(request.namespace, request.method)
     assertPeerLive(request.peer, endpoint)
@@ -800,15 +871,20 @@ export class TypertGatewayService extends Service implements TypertGateway {
     assertExactArguments(request.args, descriptor, endpoint)
     const validated = validateArguments(descriptor, request.args, endpoint)
     // Access precedes lookup resolution, so a refused call activates nothing.
+    const resources = callResources(
+      this.ctx.typert,
+      this.resourceReaders(descriptor),
+      descriptor,
+      validated,
+      request.signal ?? NEVER_ABORTED_SIGNAL,
+    )
+    await this.ctx.waterfall(
+      'gateway/call',
+      { endpoint, resources, args: validated, peer: request.peer, carrier },
+      () => Promise.resolve(),
+    )
     // oxlint-disable-next-line typescript/no-unnecessary-condition -- other packages merge non-owner kinds into PrincipalMap.
     if (request.peer.principal.kind !== 'owner') {
-      const resources = callResources(
-        this.ctx.typert,
-        this.resourceReaders(descriptor),
-        descriptor,
-        validated,
-        request.signal ?? NEVER_ABORTED_SIGNAL,
-      )
       const decision: RemoteAccessDecision = resources === undefined
         ? { kind: 'deny', reason: 'resource-invalid' }
         : this.ctx.remoteAccess.decide({

@@ -6,6 +6,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WorkspaceCommands } from './commands.ts'
+import { CallerCorpus } from './corpus.ts'
 import { DirectoryPickerController } from './directory-picker.ts'
 import { WorkspaceFeed, workspaceView } from './feed.ts'
 import { defaultWorkspaceDirectory, validateDocumentsDirectory } from './default-directory.ts'
@@ -49,6 +50,19 @@ declare module '@deepseek-ai/cordis' {
     /** Host Workspace business API and Remote namespace owner. */
     workspaceController: WorkspaceController
   }
+
+  interface Events {
+    /**
+     * Name the default Workspace directory a per-caller scope owns. A deployment
+     * whose callers keep separate directories answers with the caller's own
+     * default directory; the empty answer is the Host account, whose default
+     * then resolves from the system Documents policy.
+     * @mode waterfall
+     * @param fallback - the empty string, answered when no scope owns a directory.
+     * @param next - delegate to the remaining listeners, answering `fallback` at the end.
+     */
+    'api-workspace/default-directory'(fallback: string, next: () => Promise<string>): Promise<string>
+  }
 }
 
 /** Host service backing the generated `ctx.remote.workspace` namespace. */
@@ -61,6 +75,7 @@ export class WorkspaceController extends TypertRemoteService {
   })
 
   private readonly config: ResolvedConfig
+  private readonly corpus: CallerCorpus
   private readonly commands: WorkspaceCommands
   private readonly feed: WorkspaceFeed
 
@@ -73,7 +88,8 @@ export class WorkspaceController extends TypertRemoteService {
     ctx.typert.resources.register('workspace', { field: 'workspaceId' })
     this.config = WorkspaceController.Config(config)
     if (this.config.documentsDirectory !== undefined) validateDocumentsDirectory(this.config.documentsDirectory)
-    this.commands = new WorkspaceCommands(ctx)
+    this.corpus = new CallerCorpus(ctx)
+    this.commands = new WorkspaceCommands(ctx, this.corpus)
     this.feed = new WorkspaceFeed(ctx)
     // This package is the Loader entry for both Remote owners it hosts: the
     // directory-picking seam is abstract and never an entry itself. The child
@@ -93,15 +109,23 @@ export class WorkspaceController extends TypertRemoteService {
   }
 
   /**
-   * Initialize or reuse the default Workspace during first-use startup. The
-   * directory name is fixed, so the Host never renames or relocates an
-   * existing default; its initial title is that same name, which browser
-   * consumers label in the reader's language.
+   * Initialize or reuse the default Workspace during first-use startup. A per-caller
+   * scope answers `api-workspace/default-directory` with its own directory, whose
+   * Workspace is resolved idempotently under its basename title and never becomes
+   * the single Host default; otherwise the directory name is fixed by the Host
+   * Documents policy, so the Host never renames or relocates an existing default.
    * @param signal - caller lifetime; cancels native directory lookup.
    * @returns the durable Workspace, or undefined when first-use initialization is ineligible; creates no Session or message.
    */
   @Remote('initializeDefault')
   async initializeDefault(signal: AbortSignal): Promise<WorkspaceValue | undefined> {
+    const scoped = await this.ctx.waterfall(
+      'api-workspace/default-directory', '', () => Promise.resolve(''),
+    )
+    if (scoped !== '') {
+      const workspace = await this.ctx.workspaceRegistry.create(scoped)
+      return { workspace: workspaceView(workspace) }
+    }
     const workspace = await this.ctx.workspaceRegistry.initializeDefault(async () => {
       const timeout = AbortSignal.timeout(this.config.documentsLookupTimeoutMs)
       return await defaultWorkspaceDirectory(
@@ -193,7 +217,10 @@ export class WorkspaceController extends TypertRemoteService {
 
   /**
    * Stream a complete Workspace baseline followed by ordered increments. A
-   * non-owner receives only the Workspaces and Sessions `allows()` admits.
+   * non-owner receives only the Workspaces and Sessions `allows()` admits. A
+   * deployment that mounts a caller-directory scope withholds the Workspaces
+   * whose directory sits outside the caller's own corpus and the Sessions no
+   * admitted Workspace or visible directory accounts for, on every carrier.
    * When a delivered Workspace is no longer admitted at its next change or
    * the next order change, the stream sends a `replace` frame with the
    * complete filtered state instead of a `remove`, because a Client never
@@ -205,9 +232,12 @@ export class WorkspaceController extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   async *follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame> {
     const access = this.ctx.remoteAccess
-    const visible = (workspaceId: WorkspaceId): boolean => access.allows({ kind: 'workspace', id: workspaceId })
+    const corpus = this.corpus
+    const visible = (workspaceId: WorkspaceId): boolean =>
+      access.allows({ kind: 'workspace', id: workspaceId }) && corpus.holdsWorkspace(workspaceId)
     const sessions = (sessionIds: readonly SessionId[]): SessionId[] =>
-      sessionIds.filter(sessionId => access.allows({ kind: 'session', id: sessionId }))
+      sessionIds.filter(sessionId =>
+        access.allows({ kind: 'session', id: sessionId }) && corpus.holdsSession(sessionId))
     /** Workspaces this generation has delivered and not yet removed. */
     const delivered = new Set<WorkspaceId>()
     /** The admitted part of `value`; it becomes the delivered set. */

@@ -17,6 +17,9 @@ import {
  * Peer. `uplink` carries the Client's items; `control` cancels the logical
  * stream, and aborting it with a Remote failure as the reason delivers that
  * failure to the Client. `window` describes this stream's complete-frame inbox budget.
+ * `upgrade` is the HTTP request that admitted the socket this stream arrived
+ * on, which is the only request the carrier can offer: the stream itself runs
+ * outside any HTTP request.
  */
 export type RemoteStreamOpener = (
   endpoint: string,
@@ -25,6 +28,7 @@ export type RemoteStreamOpener = (
   peer: PeerScope,
   control: AbortController,
   window: RemoteUplinkWindow,
+  upgrade: IncomingMessage,
 ) => Promise<AsyncIterable<unknown>>
 
 /** The opener one socket uses: its Peer is fixed at upgrade time. */
@@ -99,7 +103,7 @@ export class RemoteStreamMuxServer {
       alive()
       this.startHeartbeat()
       const bound: BoundStreamOpener = (endpoint, payload, uplink, control, window) =>
-        this.open(endpoint, payload, uplink, peer, control, window)
+        this.open(endpoint, payload, uplink, peer, control, window, req)
       const connection = new RemoteStreamMuxConnection(
         websocket, bound, this.failure, this.streamInboxBytes, this.compression, alive,
       )
