@@ -33,6 +33,16 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /**
+     * Intercept an incoming HTTP request before route dispatch.
+     * Listeners may answer the request (redirect, reject) or delegate via `next()`.
+     * Used by auth-gate for identity cookie checks and login redirects.
+     * @param request - Incoming HTTP request.
+     * @param response - Response object; listeners may write to it.
+     * @param next - Delegate to the next listener or route dispatch.
+     * @mode waterfall
+     */
+    'webserver/request'(request: IncomingMessage, response: ServerResponse, next: () => Promise<void>): Promise<void>
+    /**
      * Collect the structured index injection table for the page `peer` speaks
      * for. Emitted on every index render and every worker boot-payload
      * request; listeners push their current rows, so a row's data is read
@@ -545,19 +555,24 @@ export class WebServer extends Service {
     // client dropping mid-body). Per-request failures log and answer 400 —
     // never a process exit.
     const listener = (req: IncomingMessage, res: ServerResponse): void => {
-      const next = (): void => {
-        void handle(req, res).catch((err: unknown) => {
-          this.ctx.logger.warn(err instanceof Error ? err : new Error(String(err)))
-          if (res.headersSent) {
-            res.destroy()
-            return
-          }
-          res.writeHead(400)
-          res.end()
-        })
+      const fail = (err: unknown): void => {
+        this.ctx.logger.warn(err instanceof Error ? err : new Error(String(err)))
+        if (res.headersSent) {
+          res.destroy()
+          return
+        }
+        res.writeHead(400)
+        res.end()
       }
-      if (this.gzip === undefined) next()
-      else this.gzip(req, res, next)
+      const next = (): void => {
+        void handle(req, res).catch(fail)
+      }
+      // Run the webserver/request waterfall: listeners may intercept and answer the request.
+      void this.ctx.waterfall('webserver/request', req, res, () => {
+        if (this.gzip === undefined) next()
+        else this.gzip(req, res, next)
+        return Promise.resolve()
+      }).catch(fail)
     }
     const tls = this.tlsConfig
     // Disposal waits for in-flight acquisition and closes any listener it produces.

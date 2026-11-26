@@ -416,6 +416,7 @@
       "@deepseek-ai/dsh-ptc-runtime-node/configuration": ["./packages/ptc-runtime/ptc-runtime-node/src/configuration.ts"],
       "@deepseek-ai/dsh-client-ui-audit-review": ["./packages/client/ui-audit-review/src/index.ts"],
       "@deepseek-ai/dsh-client-ui-audit-review/client": ["./packages/client/ui-audit-review/src/client/index.ts"],
+      "@deepseek-ai/dsh-host-auth-gate": ["./packages/host/auth-gate/src/index.ts"],
       "@deepseek-ai/dsh-tool-document-tools": ["./packages/tools/document-tools/src/index.ts"],
       "@deepseek-ai/dsh-tool-wiki-tools": ["./packages/tools/wiki-tools/src/index.ts"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths

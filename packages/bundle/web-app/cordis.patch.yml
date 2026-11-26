@@ -263,6 +263,26 @@
         # The listener's bind IP is accepted separately from this list.
         trustedHosts: !!js ctx.webStartup.trustedHosts
 
+    # OAuth identity resolution and HTTP gate. Provides multi-provider login
+    # (Feishu, DingTalk, WeCom, WeChat), identity cookie, and user avatar.
+    # Must load after connection for authenticatedUrl() integration.
+    # Deployment can still drive channels/adminUsers/identitySecret from env
+    # (AUTH_CHANNELS JSON, or OAUTH_APP_ID + OAUTH_APP_SECRET with optional
+    # OAUTH_TYPE / LARK_APP_ID / LARK_APP_SECRET fallbacks; SUPER_ADMIN_USERS
+    # comma list; DSH_IDENTITY_SECRET).
+    - id: auth-gate
+      name: '@deepseek-ai/dsh-host-auth-gate'
+      inject: [webServer]
+      config:
+        channels: !!js >
+          process.env.AUTH_CHANNELS
+          ? JSON.parse(process.env.AUTH_CHANNELS)
+          : ((process.env.OAUTH_APP_ID ?? process.env.LARK_APP_ID) && (process.env.OAUTH_APP_SECRET ?? process.env.LARK_APP_SECRET))
+          ? { [(process.env.OAUTH_TYPE ?? process.env.OAUTH_PRESET ?? 'feishu')]: { preset: (process.env.OAUTH_TYPE ?? process.env.OAUTH_PRESET ?? 'feishu'), enabled: true, appId: process.env.OAUTH_APP_ID ?? process.env.LARK_APP_ID, appSecret: process.env.OAUTH_APP_SECRET ?? process.env.LARK_APP_SECRET, redirectUri: 'http://localhost:3080/auth/callback/' + (process.env.OAUTH_TYPE ?? process.env.OAUTH_PRESET ?? 'feishu') } }
+          : {}
+        adminUsers: !!js process.env.SUPER_ADMIN_USERS?.split(',').map(s => s.trim()).filter(Boolean) ?? []
+        identitySecret: !!js process.env.DSH_IDENTITY_SECRET
+
     # Raw Blob and ReadableStream uploads run independently of Connection's
     # RPC and generation service.
     - id: file-upload
