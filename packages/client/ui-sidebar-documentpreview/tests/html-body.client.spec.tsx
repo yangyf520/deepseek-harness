@@ -158,6 +158,35 @@ describe('HtmlBody', () => {
     expect(screen.getByRole('alert').textContent).toBe(en.failed)
   })
 
+  it('rebuilds the preview document when the Host palette switches theme', async () => {
+    const palette = document.createElement('style')
+    palette.textContent = 'body{--dsw-alias-bg-document-preview:#fff;--dsw-alias-bg-layer-1:#fdfdfd;--dsw-alias-bg-module-platform:#f5f6f7}body[data-ds-dark-theme]{--dsw-alias-bg-document-preview:#151517;--dsw-alias-bg-layer-1:#232324;--dsw-alias-bg-layer-2:#2c2c2e}'
+    document.head.append(palette)
+    /** The bridge travels base64-encoded inside the bootstrap payload of the nth blob. */
+    const baked = async (index: number): Promise<string> => {
+      const source = await create.mock.calls[index]![0].text()
+      const payload = /text\("([A-Za-z0-9+/=]+)"\)/u.exec(source)?.[1]
+      if (payload === undefined) throw new Error('bootstrap payload missing from the preview document')
+      return (JSON.parse(atob(payload)) as { html: string }).html
+    }
+    try {
+      const view = render(<HtmlBody {...props('<p>Preview</p><script>window.ready=true</script>')} />)
+      const lightFrame = await screen.findByTitle(en.frame)
+      await waitFor(() => expect(create).toHaveBeenCalledOnce())
+      // The header rides the page tone and the row a module surface below white in a light palette.
+      expect(await baked(0)).toContain('<style data-dsh-theme-bridge>:root{color-scheme:light;--dsh-doc-page:#fff;--dsh-doc-card:#fdfdfd;--dsh-doc-row:#f5f6f7;--dsh-doc-head:#fff}')
+      act(() => { document.body.toggleAttribute('data-ds-dark-theme', true) })
+      await waitFor(() => expect(create).toHaveBeenCalledTimes(2))
+      // A dark palette stacks the row on the next layer instead, so the roles travel, not the names.
+      expect(await baked(1)).toContain('<style data-dsh-theme-bridge>:root{color-scheme:dark;--dsh-doc-page:#151517;--dsh-doc-card:#232324;--dsh-doc-row:#2c2c2e}')
+      expect(screen.getByTitle(en.frame)).not.toBe(lightFrame)
+      view.unmount()
+    } finally {
+      document.body.removeAttribute('data-ds-dark-theme')
+      palette.remove()
+    }
+  })
+
   it('follows the shared developer-tools preference from loading through a stored false to enabled', async () => {
     const host = stubConfigForm<DeveloperToolsSettings>()
     const preference = new DeveloperToolsPreference(host.scope)

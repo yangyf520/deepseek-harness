@@ -1,5 +1,6 @@
 /** A fixed bootstrap runs inside the opaque iframe; no Host callbacks enter its document. */
 import { decodeText, encodeText } from './bytes.ts'
+import { applyThemeBridge, readThemeBridge } from './theme-bridge.ts'
 
 /** One statically declared local script or stylesheet, already read under the source file's authority. */
 export interface HtmlAsset {
@@ -19,11 +20,13 @@ export interface HtmlBundle {
  * Build the outer iframe document. Its resource URLs are created inside the sandbox,
  * because that opaque origin cannot load resource URLs created by the parent.
  * @param bundle - complete HTML bytes and optional static dependencies.
+ * @param bridge - theme declarations to bake in; the Host's live surface by default,
+ *   because the document inside resolves no Host token of its own.
  * @returns bootstrap HTML; invalid UTF-8 throws before navigation.
  */
-export function createHtmlDocument(bundle: HtmlBundle): string {
+export function createHtmlDocument(bundle: HtmlBundle, bridge: string = readThemeBridge()): string {
   const payload = encodeText(JSON.stringify({
-    html: decodeText(bundle.data),
+    html: applyThemeBridge(decodeText(bundle.data), bridge),
     assets: bundle.assets.map(asset => ({ kind: asset.kind, reference: asset.reference, text: decodeText(asset.data) })),
   }))
   return `<!doctype html><meta charset="utf-8"><script>(()=>{
