@@ -53,6 +53,30 @@ native/system/test/bin/
 # Generated company-signed CUA release record.
 /packages/experimental/cua-macos/cua-helper.json
 
+# TypeScript emit that landed beside its sources: the sources own the tree, and these copies are
+# never a commit candidate. Add a hand-written declaration's name below when it lives under src/.
+packages/**/src/**/*.js
+packages/**/src/**/*.map
+packages/**/src/**/*.d.ts
+apps/**/src/**/*.js
+apps/**/src/**/*.map
+apps/**/src/**/*.d.ts
+vendor/**/src/**/*.js
+vendor/**/src/**/*.map
+vendor/**/src/**/*.d.ts
+!**/src/**/asset-imports.d.ts
+!**/src/**/css-modules.d.ts
+!**/src/**/css.d.ts
+!**/src/**/drivers.d.ts
+!**/src/**/ripgrep.d.ts
+!**/src/**/styles.d.ts
+!**/src/**/turndown-plugin-gfm.d.ts
+!**/src/**/use-sync-external-store.d.ts
+!**/src/**/vite-env.d.ts
+!packages/client/ui-dockkit/src/index.js
+!packages/client/ui-primitives/src/index.js
+!packages/client/ui-slots/src/index.js
+
 # Node heap snapshots and fatal-error reports that the source launchers write to the repository root.
 /Heap.*.heapsnapshot
 /report.*.json
