@@ -138,9 +138,17 @@ export function isTrustedApiRequest(
   if (!isLoopbackHostname(hostUrl.hostname)
     && !isTrustedAuthority(hostUrl, trustedHosts, protocol)
     && !isBindAddressAuthority(hostUrl, bindHost)) return false
-  // Cross-site fence: modern browsers label the initiator relationship on
-  // every fetch; an explicit cross-site marker is refused regardless of Origin.
-  if (header(request.headers, 'sec-fetch-site') === 'cross-site') return false
+  // Cross-site fence: a page must not read a response it cannot authorize. A
+  // request a script can observe (fetch or XHR as `cors`, or an embedded
+  // subresource/iframe) is refused when labelled cross-site, whatever its Origin
+  // says. A top-level navigation — a link click or an OAuth provider's redirect,
+  // marked `navigate` + `document` — hands the response to the browser's own
+  // frame rather than back to the initiating page, and the Host fence above has
+  // already rejected any rebounded Host; the login flow guards its own CSRF with
+  // its `state` parameter. So a top-level cross-site navigation is allowed here.
+  if (header(request.headers, 'sec-fetch-site') === 'cross-site'
+    && !(header(request.headers, 'sec-fetch-mode') === 'navigate'
+      && header(request.headers, 'sec-fetch-dest') === 'document')) return false
   // Origin fence: when a browser attaches an Origin it must be exactly this
   // authority (compared through the same normalization as the Host). Absent
   // Origin is fine — the Host fence above already bound the request. The

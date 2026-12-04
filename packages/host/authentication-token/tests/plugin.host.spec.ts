@@ -84,7 +84,8 @@ it('keeps login URL construction internal and registers only the standard plugin
   expect(url.searchParams.get('other')).toBe('1')
   expect(providers).toHaveLength(1)
   expect(providers[0]!.authenticate({ headers: { host: 'localhost:3080' } })).toBeUndefined()
-  expect(createPeer).toHaveBeenCalledExactlyOnceWith({ principal: { kind: 'owner' } })
+  // A Peer is created for credentials that name one, never while the plugin loads.
+  expect(createPeer).not.toHaveBeenCalled()
 })
 
 it('exchanges a root token, passes other routes on, and keeps browser authentication shared', async () => {
@@ -141,7 +142,7 @@ it('creates socket-owned API Peers usable by authenticated routes', async () => 
   const cookie = reply.state.headers?.['set-cookie']?.split(';', 1)[0]
   const facts = { headers: { host: 'localhost:3080', cookie } }
   expect(routes[0]!.auth).toBe('anonymous')
-  expect(providers[0]!.authenticate(facts)).toBe(createPeer.mock.results[1]!.value)
+  expect(providers[0]!.authenticate(facts)).toBe(createPeer.mock.results[0]!.value)
   const before = createPeer.mock.calls.length
   const disconnected = request(url.pathname + url.search)
   Object.assign(disconnected.socket, { destroyed: true })
@@ -202,7 +203,7 @@ it('refuses invalid API interaction declarations without creating a Peer', async
   const reply = response()
   await routes[0]!.handler(request(url.pathname + url.search), reply.res)
   expect(reply.state.status).toBe(400)
-  expect(createPeer).toHaveBeenCalledTimes(1)
+  expect(createPeer).not.toHaveBeenCalled()
 })
 
 it('removes all entry registrations on unload', async () => {

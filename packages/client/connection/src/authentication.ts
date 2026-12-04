@@ -1,6 +1,6 @@
 /** Ordered credential verification, independent of Connection's transport and source policy. */
 import { Context, Service } from '@deepseek-ai/cordis'
-import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
+import type { PeerScope, Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { AuthenticationProvider, ConnectionTrustRequest, PeerAdmission } from './rpc.ts'
 
 /** Credential verifier registry whose registrations belong to the calling plugin. */
@@ -60,6 +60,17 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Credential verification shared by Host transports and authentication plugins. */
     'connection.authentication': ConnectionAuthentication
+  }
+
+  interface Events {
+    /**
+     * Names the principal the credentials already verified on this connection
+     * speak for. An authentication provider asks it before it hands back the
+     * Peer those credentials identify; the default answer is the owner.
+     * @mode bail
+     * @param request - carrier headers and cancellation facts of the request being admitted.
+     */
+    'connection/peer-principal'(request: ConnectionTrustRequest): Principal | undefined
   }
 }
 

@@ -104,6 +104,38 @@ describe('isTrustedApiRequest', () => {
     expect(isTrustedApiRequest(request({ host: '127.0.0.1:3080', origin: 'null' }), [])).toBe(false)
   })
 
+  it('admits a top-level cross-site navigation but refuses every other cross-site shape', () => {
+    // A provider's OAuth redirect is a cross-site top-level navigation: the
+    // browser owns the response and `state` guards CSRF, so it is allowed.
+    expect(isTrustedApiRequest(request({
+      host: '127.0.0.1:3080',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'document',
+    }), [])).toBe(true)
+    // A cross-site fetch/XHR can be read back by its page → still refused.
+    expect(isTrustedApiRequest(request({
+      host: '127.0.0.1:3080',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+    }), [])).toBe(false)
+    // Embedding the app in a cross-site iframe is not a top-level navigation → refused.
+    expect(isTrustedApiRequest(request({
+      host: '127.0.0.1:3080',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'iframe',
+    }), [])).toBe(false)
+    // The navigation grant never overrides the Host fence: a rebound Host stays refused.
+    expect(isTrustedApiRequest(request({
+      host: 'evil.example:3080',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'document',
+    }), [])).toBe(false)
+  })
+
   it('accepts a same-origin browser request, with or without an Origin header', () => {
     expect(isTrustedApiRequest(request({
       host: 'localhost:3080',

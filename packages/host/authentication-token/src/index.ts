@@ -4,6 +4,7 @@ import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-credentials'
 import { CONNECT_PATH } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionTrustRequest, PeerScope } from '@deepseek-ai/dsh-client-connection'
+import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { BrowserAuth } from './browser-auth.ts'
 
@@ -23,6 +24,9 @@ export const Config: z<Config> = z.object({
   cookieMaxAgeDays: z.natural().min(1).default(30),
 })
 
+/** Principal of a connection whose credentials name no other identity. */
+const OWNER: Principal = { kind: 'owner' }
+
 /**
  * Register the token provider and its optional Web transport integration.
  * @param ctx - plugin scope owning the shared Peer and registrations.
@@ -30,12 +34,29 @@ export const Config: z<Config> = z.object({
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, config.cookieMaxAgeDays)
-  const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  const peers = new Map<string, PeerScope>()
+  /**
+   * The Peer one principal's verified credentials speak for, created once and
+   * reused while it lives.
+   * @param principal - identity another plugin named for these credentials.
+   * @returns the live Peer of this principal.
+   */
+  const peerFor = (principal: Principal): PeerScope => {
+    const key = JSON.stringify(principal)
+    const existing = peers.get(key)
+    if (existing !== undefined && !existing.signal.aborted) return existing
+    const created = ctx.connection.createPeer({ principal })
+    peers.set(key, created)
+    created.ctx.effect(() => () => {
+      if (peers.get(key) === created) peers.delete(key)
+    }, 'host-authentication-token: principal Peer')
+    return created
+  }
   const apiPeers = new Map<PeerScope['id'], PeerScope>()
   ctx.connection.authentication.register({
     authenticate(request) {
       const secure = ctx.get('webServer')?.protocol === 'https:'
-      if (auth.isAuthenticated(request, secure)) return peer
+      if (auth.isAuthenticated(request, secure)) return peerFor(ctx.bail(ctx, 'connection/peer-principal', request) ?? OWNER)
       const id = auth.authenticateApi(request, secure)
       return id === undefined ? undefined : apiPeers.get(id)
     },

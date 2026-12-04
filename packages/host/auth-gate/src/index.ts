@@ -1,0 +1,964 @@
+/**
+ * auth-gate host plugin: OAuth identity resolution and HTTP gate.
+ * Provides multi-provider OAuth login (Feishu, DingTalk, WeCom, WeChat),
+ * identity cookie management, and user info injection into the SPA.
+ * @module @deepseek-ai/dsh-host-auth-gate
+ */
+
+import { Context, Service } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
+import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { TLSSocket } from 'node:tls'
+import { dirname } from 'node:path'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Who each request's operator is; absent when this plugin is not mounted. */
+    authIdentity?: AuthIdentity
+  }
+}
+
+/* ── Runtime state ────────────────────────────────────────────────────── */
+
+/** Derived fields `apply` populates once per host process; the plugin is a singleton. */
+interface Runtime {
+  adminUsers: string[]
+  identitySecret: string | undefined
+  identityCookieMaxAgeSec: number
+  oauthHttpTimeoutMs: number
+  stateTtlMs: number
+  maxPendingStates: number
+  /** Whether at least one channel is configured well enough to sign someone in. */
+  enforcing: boolean
+}
+
+const DEFAULT_RUNTIME: Runtime = {
+  adminUsers: [],
+  identitySecret: undefined,
+  identityCookieMaxAgeSec: 86_400,
+  oauthHttpTimeoutMs: 15_000,
+  stateTtlMs: 600_000,
+  maxPendingStates: 1_000,
+  enforcing: false,
+}
+
+let runtime: Runtime = { ...DEFAULT_RUNTIME }
+
+/* ── Identity types ─────────────────────────────────────────────────────── */
+
+/** Authenticated user derived from OAuth provider. */
+export interface AuthUser {
+  provider: string
+  userId: string
+  displayName?: string
+  englishName?: string
+  /**
+   * The employer's staff number. The identity provider's directory owns it, not
+   * the signed-in user, so unlike {@link AuthUser.englishName} it can authorize.
+   */
+  employeeId?: string
+  avatarUrl?: string
+  /**
+   * When this cookie was minted, in epoch milliseconds. The browser drops the
+   * cookie at `Max-Age`, but a transport that captured the request headers keeps
+   * presenting it, so the Host checks this itself. Absent on a cookie minted
+   * before this field existed: it stays accepted until the browser expires it.
+   */
+  issuedAt?: number
+}
+
+/** Browser principal carrying the authenticated user. */
+const IDENTITY_COOKIE = 'dsh-identity'
+
+/**
+ * Derive the role from the `adminUsers` allowlist — server-authoritative, never from the cookie.
+ * @param user - identity resolved from an OAuth callback.
+ * @returns `admin` when the staff number or provider user id is allowlisted, otherwise `member`.
+ */
+function resolveRole(user: AuthUser): 'admin' | 'member' {
+  if (runtime.adminUsers.length === 0) return 'member'
+  // A display name or English name is editable by the user at the identity
+  // provider, so neither may grant a role. The staff number (this tenant sets its
+  // directory id as the Feishu `user_id`) and the immutable provider `open_id` are
+  // both provider-owned, so either may match the allowlist; the staff number wins.
+  const candidates = [user.employeeId, user.userId]
+  return runtime.adminUsers.some(entry => candidates.some(
+    value => typeof value === 'string' && value.trim().toLowerCase() === entry,
+  )) ? 'admin' : 'member'
+}
+
+/* ── Helpers ────────────────────────────────────────────────────────────── */
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.split(':')[0]
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+}
+
+function pathnameOf(req: IncomingMessage): string {
+  return new URL(req.url ?? '/', 'http://x').pathname
+}
+
+/**
+ * A carrier of the identity cookie header: Node request headers, a Fetch
+ * `Headers`, or a plain header record. Connection admission names its Peer
+ * from the last two before any HTTP request exists.
+ */
+export type IdentityHeaders =
+  | IncomingMessage['headers']
+  | Headers
+  | Readonly<Record<string, string | readonly string[] | undefined>>
+
+/**
+ * The `cookie` header of one request or header set.
+ * @param headers - Node request headers, a Fetch `Headers`, or a plain header record.
+ * @returns the cookie header, or `undefined` when none is present.
+ */
+function cookieHeaderOf(headers: IdentityHeaders): string | undefined {
+  if (typeof (headers as Headers).get === 'function') return (headers as Headers).get('cookie') ?? undefined
+  const value = (headers as Readonly<Record<string, string | readonly string[] | undefined>>)['cookie']
+  return typeof value === 'string' ? value : value?.join('; ')
+}
+
+/**
+ * Parse a header set's `cookie` header into name/value pairs.
+ * @param headers - headers carrying the cookie.
+ * @returns every cookie the headers carry; empty when they send none.
+ */
+function parseCookies(headers: IdentityHeaders): Record<string, string> {
+  const cookie = cookieHeaderOf(headers)
+  if (!cookie) return {}
+  return Object.fromEntries(
+    cookie.split(';').map((c): [string, string] => {
+      const [k, ...v] = c.trim().split('=')
+      return [k ?? '', v.join('=')]
+    }),
+  )
+}
+
+/**
+ * Whether one request reached the Host over a transport a browser treats as protected.
+ * @param req - incoming HTTP request.
+ * @returns true for direct TLS, or for a fronting proxy that reports `https`.
+ */
+function isSecureRequest(req: IncomingMessage): boolean {
+  if (req.socket instanceof TLSSocket) return true
+  const forwarded = req.headers['x-forwarded-proto']
+  const proto = Array.isArray(forwarded) ? forwarded[0] : forwarded
+  return proto?.split(',')[0]?.trim() === 'https'
+}
+
+/**
+ * The origin the client used to reach this request: the scheme it negotiated
+ * (direct TLS, or a fronting proxy reporting `https`) plus the `Host` header.
+ * Redirection targets follow this instead of a configured address, so the same
+ * build works on loopback, a LAN address, a hostname, or a TLS-terminating proxy.
+ * `X-Forwarded-Host` is never read: any client can set it, and a redirect built
+ * from it would carry the launch token to an address this process did not verify.
+ * @param req - incoming HTTP request.
+ * @returns the absolute origin, or `undefined` when the request names no host.
+ */
+function requestOrigin(req: IncomingMessage): string | undefined {
+  const rawHost = req.headers.host
+  const host = typeof rawHost === 'string' ? rawHost : rawHost?.[0]
+  if (host === undefined || host === '') return undefined
+  return `${isSecureRequest(req) ? 'https:' : 'http:'}//${host}`
+}
+
+/**
+ * Pin the verified identity onto the response.
+ * @param req - request naming the scheme the browser used, so a Host behind a TLS
+ * terminating proxy issues a `Secure` cookie while plain-http loopback does not.
+ * @param res - response to set the cookie on.
+ * @param user - authenticated user whose public claims travel in the payload.
+ */
+function setIdentityCookie(req: IncomingMessage, res: ServerResponse, user: AuthUser): void {
+  const { issuedAt: _i, ...safe } = user
+  const json = Buffer.from(JSON.stringify({ ...safe, issuedAt: Date.now() })).toString('base64url')
+  // `SameSite=Lax` stays fixed: this cookie is only ever first-party, so `None`
+  // would widen exposure with no consumer while `Strict` would drop the top-level
+  // navigation returning from the identity provider.
+  const secure = isSecureRequest(req) ? '; Secure' : ''
+  res.setHeader('set-cookie', `${IDENTITY_COOKIE}=${signIdentity(json)}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${runtime.identityCookieMaxAgeSec}`)
+}
+
+/**
+ * Expire the identity cookie with the same attributes `setIdentityCookie`
+ * writes, so a browser matches and drops it. Sign-out reaches `/auth/logout`.
+ * @param req - request whose secure scheme selects the `Secure` attribute.
+ * @param res - response to write the clearing `set-cookie` header on.
+ */
+function clearIdentityCookie(req: IncomingMessage, res: ServerResponse): void {
+  const secure = isSecureRequest(req) ? '; Secure' : ''
+  res.setHeader('set-cookie', `${IDENTITY_COOKIE}=; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=0`)
+}
+
+/** Cache for the identity HMAC key; `apply` populates it from `Config.identitySecret` when set. */
+let identityKeyCache: Buffer | undefined
+
+/**
+ * The key authenticating every identity cookie. `apply` pins it from
+ * `Config.identitySecret` so replicas agree; otherwise the first start
+ * generates one and persists it under `$DSH_HOME/state`, so a restart does not
+ * invalidate live sessions.
+ * @returns the HMAC key for identity payloads.
+ */
+function identityKey(): Buffer {
+  if (identityKeyCache !== undefined) return identityKeyCache
+  const pinned = runtime.identitySecret?.trim()
+  if (pinned !== undefined && pinned !== '') {
+    identityKeyCache = Buffer.from(pinned, 'utf8')
+    return identityKeyCache
+  }
+  const path = dshHomePath('state', 'identity-cookie.key')
+  try {
+    identityKeyCache = Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url')
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    const generated = randomBytes(32)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, generated.toString('base64url'), { mode: 0o600 })
+    identityKeyCache = generated
+  }
+  return identityKeyCache
+}
+
+/** Sign one JSON payload as `<payload>.<hmac>`. */
+function signIdentity(json: string): string {
+  return `${json}.${createHmac('sha256', identityKey()).update(json).digest('base64url')}`
+}
+
+/**
+ * Verify a signed identity payload.
+ * @param raw - the cookie value as `<payload>.<hmac>`.
+ * @returns the payload, or undefined when the signature is absent or wrong.
+ */
+function verifyIdentity(raw: string): string | undefined {
+  const dot = raw.lastIndexOf('.')
+  if (dot <= 0) return undefined
+  const json = raw.slice(0, dot)
+  const signature = raw.slice(dot + 1)
+  const expected = createHmac('sha256', identityKey()).update(json).digest('base64url')
+  if (signature.length !== expected.length) return undefined
+  return timingSafeEqual(Buffer.from(signature), Buffer.from(expected)) ? json : undefined
+}
+
+/**
+ * Whether a decoded cookie payload carries the identity fields the Host reads.
+ * @param value - parsed JSON from a signed identity cookie.
+ * @returns whether the payload is a usable {@link AuthUser}.
+ */
+function isAuthUser(value: unknown): value is AuthUser {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return typeof record.provider === 'string' && typeof record.userId === 'string'
+}
+
+/**
+ * Whether a cookie's mint time is still inside the configured lifetime.
+ * A payload minted before {@link AuthUser.issuedAt} existed carries none and
+ * stays accepted: the browser expires it at `Max-Age`, and rejecting it would
+ * sign every live browser out on upgrade.
+ * @param issuedAt - claimed mint time from the cookie payload.
+ * @returns whether the claim is absent, or a finite time inside the lifetime.
+ */
+function isFreshIssue(issuedAt: unknown): boolean {
+  if (issuedAt === undefined) return true
+  if (typeof issuedAt !== 'number' || !Number.isFinite(issuedAt)) return false
+  return Date.now() - issuedAt <= runtime.identityCookieMaxAgeSec * 1_000
+}
+
+/**
+ * Read the authenticated user from the signed identity cookie.
+ * @param headers - headers carrying the identity cookie.
+ * @returns the user the cookie proves, or undefined when it is absent, unsigned, malformed, or past its lifetime.
+ */
+function userFromHeaders(headers: IdentityHeaders): AuthUser | undefined {
+  const raw = parseCookies(headers)[IDENTITY_COOKIE]
+  if (!raw) return undefined
+  const json = verifyIdentity(raw)
+  if (json === undefined) return undefined
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(json, 'base64url').toString())
+    if (!isAuthUser(parsed) || !isFreshIssue(parsed.issuedAt)) return undefined
+    return parsed
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Request identity as the gate reports it: the cookie's claims plus the role the
+ * Host's allowlist decides, which a cookie never carries.
+ */
+export type GateIdentity = AuthUser & { role: 'admin' | 'member' }
+
+/**
+ * Identify the operator one request signs for, with the role the Host decides.
+ * @param request - HTTP request or WebSocket upgrade carrying the identity cookie.
+ * @returns the identity and its server-authoritative role, or `undefined` when its cookie is absent, unsigned, or malformed.
+ */
+function identityOf(request: IncomingMessage): GateIdentity | undefined {
+  const user = userFromHeaders(request.headers)
+  return user === undefined ? undefined : { ...user, role: resolveRole(user) }
+}
+
+/**
+ * Request identity seam: who each HTTP request or WebSocket upgrade names.
+ * A Host that mounts no gate names nobody, which is the single-user answer.
+ */
+export class AuthIdentity extends Service {
+  /** @param ctx - owning Host plugin Context. */
+  constructor(ctx: Context) {
+    super(ctx, 'authIdentity')
+  }
+
+  /**
+   * Identify the operator a request signs for.
+   * @param request - HTTP request or WebSocket upgrade carrying the identity cookie.
+   * @returns the identity with its server-authoritative role, or `undefined` when the request carries none.
+   */
+  userOf(request: IncomingMessage): GateIdentity | undefined {
+    return identityOf(request)
+  }
+
+  /**
+   * Identify the operator a header set signs for, for a caller that holds request
+   * headers without a request: Connection admission names its Peer before any
+   * HTTP request exists.
+   * @param headers - headers carrying the identity cookie.
+   * @returns the identity with its server-authoritative role, or `undefined` when the headers carry none.
+   */
+  userOfHeaders(headers: IdentityHeaders): GateIdentity | undefined {
+    const user = userFromHeaders(headers)
+    return user === undefined ? undefined : { ...user, role: resolveRole(user) }
+  }
+
+  /**
+   * Whether a request presented an identity cookie at all, whatever its state.
+   * A transport that captured its request headers keeps presenting the cookie
+   * after it expires or is signed out, so a consumer must tell that apart from
+   * an entry that never named a user.
+   * @param request - HTTP request or WebSocket upgrade carrying the identity cookie.
+   * @returns whether a non-empty identity cookie is present.
+   */
+  claimsIdentity(request: IncomingMessage): boolean {
+    const raw = parseCookies(request.headers)[IDENTITY_COOKIE]
+    return raw !== undefined && raw !== ''
+  }
+
+  /**
+   * Whether this Host can sign anyone in: one enabled channel carries a complete
+   * OAuth configuration. Without it the gate admits every request unnamed, so a
+   * consumer that requires a named tenant cannot hold that line and has to say so
+   * instead of refusing in silence.
+   * @returns true when a signed-in request can reach {@link AuthIdentity.userOf}.
+   */
+  enforcing(): boolean {
+    return runtime.enforcing
+  }
+}
+
+/* ── OAuth presets ──────────────────────────────────────────────────────── */
+
+interface OAuth2Preset {
+  authorizeUrl: string
+  tokenUrl: string
+  userinfoUrl: string
+  scope: string
+  claims: { userId: string; displayName?: string; englishName?: string; employeeId?: string; avatar?: string }
+}
+
+const OAUTH2_PRESETS = {
+  feishu: {
+    authorizeUrl: 'https://accounts.feishu.cn/open-apis/authen/v1/authorize',
+    tokenUrl: 'https://open.feishu.cn/open-apis/authen/v2/oauth/token',
+    userinfoUrl: 'https://open.feishu.cn/open-apis/authen/v1/user_info',
+    scope: 'contact:user.base:readonly',
+    claims: { userId: 'open_id', displayName: 'name', englishName: 'en_name', employeeId: 'user_id', avatar: 'avatar_url' },
+  },
+  dingtalk: {
+    authorizeUrl: 'https://login.dingtalk.com/oauth2/auth',
+    tokenUrl: 'https://api.dingtalk.com/v1.0/oauth2/userAccessToken',
+    userinfoUrl: 'https://api.dingtalk.com/v1.0/contact/users/me',
+    scope: 'openid',
+    claims: { userId: 'unionId', displayName: 'nick', avatar: 'avatarUrl' },
+  },
+  wecom: {
+    authorizeUrl: 'https://open.weixin.qq.com/connect/oauth2/authorize',
+    tokenUrl: 'https://qyapi.weixin.qq.com/cgi-bin/gettoken',
+    userinfoUrl: 'https://qyapi.weixin.qq.com/cgi-bin/user/getuserinfo',
+    scope: 'snsapi_base',
+    claims: { userId: 'UserId', displayName: 'Name', avatar: 'Avatar' },
+  },
+  'wechat-scan': {
+    authorizeUrl: 'https://open.weixin.qq.com/connect/qrconnect',
+    tokenUrl: 'https://api.weixin.qq.com/sns/oauth2/access_token',
+    userinfoUrl: 'https://api.weixin.qq.com/sns/userinfo',
+    scope: 'snsapi_login',
+    claims: { userId: 'openid', displayName: 'nickname', avatar: 'headimgurl' },
+  },
+} as const satisfies Record<string, OAuth2Preset>
+
+/** Preset ids this build ships: the providers whose endpoints and claim names are known. */
+type BuiltinPreset = keyof typeof OAUTH2_PRESETS
+
+/** One configured login channel. */
+interface ChannelConfig {
+  preset: BuiltinPreset
+  enabled: boolean
+  appId: string
+  /** Inline secret (typically an env reference from `cordis.yml`). */
+  appSecret?: string
+  /** Credential ref name resolved through `ctx.credentials`. */
+  appSecretRef?: string
+  redirectUri: string
+  /** Override the preset's authorize endpoint for a private or self-hosted identity provider. */
+  authorizeUrl?: string
+  /** Override the preset's token endpoint; the platform's exchange protocol still applies. */
+  tokenUrl?: string
+  /** Override the preset's userinfo endpoint; the platform's claim mapping still applies. */
+  userinfoUrl?: string
+}
+
+/** Resolve one channel's endpoints: the built-in preset, with any per-channel override applied. */
+function effectivePreset(channel: ChannelConfig): OAuth2Preset {
+  const base = OAUTH2_PRESETS[channel.preset]
+  return {
+    authorizeUrl: channel.authorizeUrl ?? base.authorizeUrl,
+    tokenUrl: channel.tokenUrl ?? base.tokenUrl,
+    userinfoUrl: channel.userinfoUrl ?? base.userinfoUrl,
+    scope: base.scope,
+    claims: base.claims,
+  }
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  feishu: '飞书 Feishu', dingtalk: '钉钉 DingTalk', wecom: '企业微信 WeCom', 'wechat-scan': '微信扫码 WeChat',
+}
+
+/** True when at least one channel is fully configured. */
+function hasCredentials(channel: ChannelConfig): boolean {
+  return (channel.appSecret !== undefined && channel.appSecret !== '') ||
+    (channel.appSecretRef !== undefined && channel.appSecretRef !== '')
+}
+
+function gateActive(channels: Record<string, ChannelConfig>): boolean {
+  for (const channel of Object.values(channels)) {
+    if (!channel.enabled) continue
+    if (channel.appId && hasCredentials(channel) && channel.redirectUri) return true
+  }
+  return false
+}
+
+function enabledChannels(channels: Record<string, ChannelConfig>): [string, ChannelConfig][] {
+  return Object.entries(channels).filter(([, c]) =>
+    c.enabled && Boolean(c.appId && hasCredentials(c) && c.redirectUri))
+}
+
+/* ── OAuth flow ─────────────────────────────────────────────────────────── */
+
+/**
+ * Pick the callback address the provider should return to. A configured
+ * loopback redirect follows the request's authority and scheme, so the same
+ * build serves loopback, a LAN address, a hostname, and a TLS-terminating
+ * proxy; any other host keeps the configured value.
+ * @param configured - redirect URI from the channel configuration.
+ * @param req - incoming request whose Host and protocol name the reachable address.
+ * @returns the redirect URI to send to the provider.
+ */
+function effectiveRedirectUri(
+  configured: string,
+  req: IncomingMessage,
+): string {
+  const origin = requestOrigin(req)
+  if (origin === undefined) return configured
+  try {
+    const redirect = new URL(configured)
+    const request = new URL(origin)
+    if (!isLoopbackHostname(redirect.hostname)) return configured
+    redirect.protocol = request.protocol
+    redirect.hostname = request.hostname
+    redirect.port = request.port
+    return redirect.toString()
+  } catch {
+    return configured
+  }
+}
+
+interface CredentialsResolve {
+  resolve(ref: CredentialRef): Promise<{ value: string } | undefined>
+}
+
+async function resolveAppSecret(ctx: Context, channel: ChannelConfig): Promise<string> {
+  if (channel.appSecret !== undefined && channel.appSecret !== '') return channel.appSecret
+  if (channel.appSecretRef === undefined || channel.appSecretRef === '') {
+    throw new Error('channel needs appSecret or appSecretRef')
+  }
+  const credentials = ctx.get('credentials') as CredentialsResolve | undefined
+  if (!credentials) throw new Error('ctx.credentials is required to resolve appSecretRef')
+  const resolved = await credentials.resolve(credentialRef(channel.appSecretRef))
+  if (!resolved) throw new Error(`credential "${channel.appSecretRef}" is not configured`)
+  return resolved.value
+}
+const pendingStates = new Map<string, { channelId: string; expiresAt: number; redirectUri: string }>()
+
+function pruneExpiredStates(now = Date.now()): void {
+  for (const [state, entry] of pendingStates) {
+    if (entry.expiresAt <= now) pendingStates.delete(state)
+  }
+}
+
+function channelIdFromPath(pathname: string, prefix: string): string {
+  if (!pathname.startsWith(prefix)) return ''
+  return pathname.slice(prefix.length).split('/').filter(Boolean)[0] ?? ''
+}
+
+async function exchangeCode(
+  channel: ChannelConfig, preset: OAuth2Preset, code: string, secret: string, redirectUri: string,
+): Promise<string> {
+  if (channel.preset === 'wecom') {
+    const url = new URL(preset.tokenUrl)
+    url.searchParams.set('corpid', channel.appId)
+    url.searchParams.set('corpsecret', secret)
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(runtime.oauthHttpTimeoutMs) })
+    const data = await res.json() as Record<string, string>
+    return data.access_token ?? ''
+  }
+  const payload = {
+    grant_type: 'authorization_code', client_id: channel.appId,
+    client_secret: secret, code, redirect_uri: redirectUri,
+  }
+  const useJson = channel.preset === 'feishu' || channel.preset === 'dingtalk'
+  const res = await fetch(preset.tokenUrl, {
+    method: 'POST',
+    body: useJson ? JSON.stringify(payload) : new URLSearchParams(payload),
+    headers: { 'content-type': useJson ? 'application/json; charset=utf-8' : 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(runtime.oauthHttpTimeoutMs),
+  })
+  const data = await res.json() as Record<string, unknown>
+  const errCode = data.code
+  if (typeof errCode === 'number' && errCode !== 0) {
+    const reason = [data.error_description, data.error, data.msg]
+      .find((value): value is string => typeof value === 'string')
+    throw new Error(`token exchange failed: ${reason ?? ''}`)
+  }
+  const token = data.access_token ?? data.user_access_token
+  if (typeof token !== 'string' || !token) throw new Error('token exchange returned no access_token')
+  return token
+}
+
+async function fetchUserInfo(preset: OAuth2Preset, token: string): Promise<Record<string, string>> {
+  const res = await fetch(preset.userinfoUrl, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(runtime.oauthHttpTimeoutMs),
+  })
+  const data = await res.json() as { code?: number; data?: Record<string, string>; msg?: string; error?: string }
+  if (typeof data.code === 'number' && data.code !== 0) {
+    throw new Error(`userinfo failed: ${data.msg ?? data.error ?? ''}`)
+  }
+  const nested = data.data
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) return nested
+  return data as Record<string, string>
+}
+
+function mapClaims(preset: OAuth2Preset, raw: Record<string, string>): AuthUser {
+  const user: AuthUser = { provider: 'oauth2', userId: raw[preset.claims.userId] ?? '' }
+  const dn = preset.claims.displayName ? raw[preset.claims.displayName] : undefined
+  if (dn !== undefined) user.displayName = dn
+  const en = preset.claims.englishName ? raw[preset.claims.englishName] : undefined
+  if (en !== undefined) user.englishName = en
+  const emp = preset.claims.employeeId ? raw[preset.claims.employeeId] : undefined
+  if (emp !== undefined && emp !== '') user.employeeId = emp
+  const av = preset.claims.avatar ? raw[preset.claims.avatar] : undefined
+  if (av !== undefined) user.avatarUrl = av
+  return user
+}
+
+/* ── Route handlers ─────────────────────────────────────────────────────── */
+
+/**
+ * The login entry a reader clicks to start over: the sole channel's own URL when
+ * one is enabled, so the link is one redirect deep, and the channel list
+ * otherwise.
+ * @param channels - configured login channels.
+ * @returns the path to offer on a retry.
+ */
+function loginEntryHref(channels: Record<string, ChannelConfig>): string {
+  const enabled = enabledChannels(channels)
+  const sole = enabled.length === 1 ? enabled[0] : undefined
+  return sole === undefined ? '/auth' : `/auth/login/${encodeURIComponent(sole[0])}`
+}
+
+/**
+ * Answer one failed login attempt with a page the reader can act on.
+ * An expired or replayed `state`, a cancelled consent, a channel that is no
+ * longer configured, and a provider error would otherwise end in bare text that
+ * leaves no route back into the product, which is what a refresh or a saved
+ * callback link produces. The status keeps its exact meaning for logs and
+ * monitors; the body names the cause and links to the login entry. Redirecting
+ * is not an option: one enabled channel makes `/auth` start OAuth at once, so a
+ * failure that returns there repeats the provider round trip forever.
+ * @param res - response to answer.
+ * @param status - status describing the failure.
+ * @param reason - one-line cause in the reader's terms, already localized.
+ * @param channels - configured login channels, for the retry link.
+ */
+function renderLoginRetry(
+  res: ServerResponse,
+  status: number,
+  reason: string,
+  channels: Record<string, ChannelConfig>,
+): void {
+  const href = loginEntryHref(channels)
+  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>登录未完成 · Sign-in incomplete</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:14px/1.5 system-ui;background:#0b0d10;color:#e8eaed}
+.card{width:min(360px,90vw);padding:24px;border:1px solid #333;border-radius:12px;background:#14181d}
+h1{margin:0 0 12px;font-size:18px}p{margin:0 0 20px;color:#a8b0ba}
+a{display:block;padding:10px;background:#3370ff;color:#fff;text-decoration:none;border-radius:6px;text-align:center}</style>
+</head><body><div class="card"><h1>登录未完成 · Sign-in incomplete</h1><p>${reason}</p>
+<a href="${href}">重新登录 · Sign in again</a></div></body></html>`)
+}
+
+/** GET /auth — redirect to sole channel or show minimal login links. */
+function landingHandler(channels: Record<string, ChannelConfig>, req: IncomingMessage, res: ServerResponse): void {
+  const enabled = enabledChannels(channels)
+  if (enabled.length === 0) { res.writeHead(503); res.end('No OAuth channels configured'); return }
+  const sole = enabled[0]
+  if (enabled.length === 1 && sole !== undefined) {
+    beginLogin(channels, sole[0], req, res)
+    return
+  }
+  const links = enabled.map(([id]) =>
+    `<a href="/auth/login/${encodeURIComponent(id)}" style="display:block;padding:10px;margin:8px 0;background:#333;color:#fff;text-decoration:none;border-radius:6px;text-align:center">${PROVIDER_LABELS[id] ?? id}</a>`,
+  ).join('')
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+  res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Sign in</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:14px/1.5 system-ui;background:#0b0d10;color:#e8eaed}
+.card{width:min(320px,90vw);padding:24px;border:1px solid #333;border-radius:12px;background:#14181d}h1{margin:0 0 16px;font-size:18px}</style>
+</head><body><div class="card"><h1>Sign in</h1>${links}</div></body></html>`)
+}
+
+/** GET /auth/login/:channel — begin OAuth for a specific channel. */
+function loginHandler(channels: Record<string, ChannelConfig>, req: IncomingMessage, res: ServerResponse): void {
+  const channelId = channelIdFromPath(pathnameOf(req), '/auth/login/')
+  beginLogin(channels, channelId, req, res)
+}
+
+function beginLogin(channels: Record<string, ChannelConfig>, channelId: string, req: IncomingMessage, res: ServerResponse): void {
+  const channel = channels[channelId]
+  if (!channel || !channel.enabled) {
+    renderLoginRetry(res, 404, '该登录方式当前不可用。 · This sign-in method is unavailable.', channels)
+    return
+  }
+  pruneExpiredStates()
+  // Login URLs are unauthenticated, so the pending map needs a hard bound:
+  // drop the oldest attempt instead of letting any caller grow process memory.
+  while (pendingStates.size >= runtime.maxPendingStates) {
+    const oldest = pendingStates.keys().next().value
+    if (oldest === undefined) break
+    pendingStates.delete(oldest)
+  }
+  const state = randomUUID()
+  const redirectUri = effectiveRedirectUri(channel.redirectUri, req)
+  pendingStates.set(state, { channelId, expiresAt: Date.now() + runtime.stateTtlMs, redirectUri })
+  const preset = effectivePreset(channel)
+  const url = new URL(preset.authorizeUrl)
+  url.searchParams.set('client_id', channel.appId)
+  url.searchParams.set('redirect_uri', redirectUri)
+  url.searchParams.set('response_type', 'code')
+  url.searchParams.set('scope', preset.scope)
+  url.searchParams.set('state', state)
+  if (channel.preset === 'wechat-scan') url.searchParams.set('appid', channel.appId)
+  res.writeHead(302, { location: url.toString() })
+  res.end()
+}
+
+/** GET /auth/callback/:channel — OAuth callback, exchanges code for identity. */
+async function callbackHandler(
+  ctx: Context, channels: Record<string, ChannelConfig>,
+  req: IncomingMessage, res: ServerResponse,
+): Promise<void> {
+  const channelId = channelIdFromPath(pathnameOf(req), '/auth/callback/')
+  const channel = channels[channelId]
+  if (!channel || !channel.enabled) {
+    ctx.logger.error('auth-gate callback: channel not found or disabled', { channelId, hasChannel: !!channel })
+    renderLoginRetry(res, 404, '该登录方式当前不可用。 · This sign-in method is unavailable.', channels)
+    return
+  }
+  const url = new URL(req.url ?? '', 'http://x')
+  const code = url.searchParams.get('code')
+  const state = url.searchParams.get('state')
+  if (!code) {
+    ctx.logger.error('auth-gate callback: provider returned no code', { error: url.searchParams.get('error') })
+    renderLoginRetry(res, 400, '登录被取消或未返回结果，请重新登录。 · The provider returned no sign-in result. Start again.', channels)
+    return
+  }
+  pruneExpiredStates()
+  const pending = state ? pendingStates.get(state) : undefined
+  if (!pending || pending.channelId !== channelId) {
+    ctx.logger.error('auth-gate callback: invalid or expired state', {
+      state,
+      hasPending: !!pending,
+      pendingChannelId: pending?.channelId,
+      requestChannelId: channelId,
+      pendingStatesSize: pendingStates.size,
+    })
+    renderLoginRetry(res, 400, '本次登录已过期或已使用，请重新登录。 · This sign-in attempt expired or was already used. Start again.', channels)
+    return
+  }
+  pendingStates.delete(state as string)
+  try {
+    const preset = effectivePreset(channel)
+    const secret = await resolveAppSecret(ctx, channel)
+    const token = await exchangeCode(channel, preset, code, secret, pending.redirectUri)
+    const raw = await fetchUserInfo(preset, token)
+    const user = mapClaims(preset, raw)
+    if (!user.userId) {
+      ctx.logger.error('auth-gate callback: userinfo carried no user id', { channelId })
+      renderLoginRetry(res, 502, '身份提供方未返回账号标识。 · The identity provider returned no account identifier.', channels)
+      return
+    }
+    user.provider = channelId
+    setIdentityCookie(req, res, user)
+    // Hand the browser to /auth/complete on the authority and scheme it arrived
+    // on, so a proxy, a LAN address, or a hostname never strands the return leg
+    // on the configured address. The launch token stays out of this URL:
+    // /auth/complete reads it from the signing process, and a link that survives
+    // in a browser history or a proxy log therefore grants nothing.
+    const origin = requestOrigin(req) ?? new URL(pending.redirectUri).origin
+    res.writeHead(303, {
+      'cache-control': 'no-store',
+      'location': `${origin}/auth/complete`,
+      'referrer-policy': 'no-referrer',
+    })
+    res.end()
+  } catch (error) {
+    // The provider exchange, the app-secret lookup, or a configured URL this
+    // handler cannot repair failed here. The detail reaches the log, not the
+    // browser: a provider error body can carry the app id and redirect target.
+    ctx.logger.error('auth-gate callback: OAuth exchange failed', { channelId, error })
+    renderLoginRetry(res, 500, '登录未完成，请稍后重试。 · Sign-in did not complete. Try again shortly.', channels)
+  }
+}
+
+/* ── Browser-session self-heal ──────────────────────────────────────────── */
+
+/**
+ * The paths the Web carrier serves as the index document: the application root
+ * and its file name. These are the only requests Connection can answer with the
+ * browser-session 401, because every other path either resolves to a file in the
+ * distribution or is owned by an API route.
+ */
+const INDEX_PATHS = new Set(['/', '/index.html'])
+
+/**
+ * The tokenized entry URL for an index request the browser session cannot serve,
+ * or `undefined` when the request may proceed.
+ *
+ * Connection answers a missing or unusable browser-session cookie with a plain
+ * 401 that tells the reader to reopen the URL the process printed at startup.
+ * That dead end is reached from every environment where that address is not at
+ * hand: a restarted process, a different hostname or port, an expired cookie, or
+ * an OAuth return leg whose cookie the browser withheld. The launch token is
+ * still current here, so the gate re-enters the root with it, and the exchange
+ * mints a fresh cookie bound to the authority the request actually used.
+ *
+ * The exchange terminates: a browser that returns the identity cookie returned
+ * by this gate also keeps the cookie minted one hop later for the same site, so
+ * the next index request carries a session and is served.
+ * @param entryUrls - this process's advertised authenticated entry URLs.
+ * @param connection - Host Connection, consulted for its own rejection reason.
+ * @param req - identity-authenticated request for the application root.
+ * @returns the absolute entry URL to redirect to, or `undefined` to delegate.
+ */
+function stalledEntryRedirect(
+  entryUrls: readonly string[],
+  connection: HostConnectionHandle,
+  req: IncomingMessage,
+): string | undefined {
+  if (req.method !== 'GET' || !INDEX_PATHS.has(pathnameOf(req))) return undefined
+  // Only a missing credential heals; an authority the Host fence rejects stays refused.
+  const admission = connection.admit({ headers: req.headers, method: req.method, url: req.url })
+  if (!('rejection' in admission) || admission.rejection !== 401) return undefined
+  const origin = requestOrigin(req)
+  if (origin === undefined) return undefined
+  const entry = entryUrls.find(url => new URL(url).origin === origin)
+  // The exchange itself arrives carrying that URL, so it delegates and Connection
+  // mints the cookie instead of redirecting onto itself.
+  return entry === undefined || new URL(req.url ?? '/', origin).href === entry ? undefined : entry
+}
+
+/* ── Plugin entry ───────────────────────────────────────────────────────── */
+
+export const name = 'auth-gate'
+
+/** One login channel as it appears in `cordis.yml`. */
+const ChannelSchema = z.object({
+  preset: z.union([z.const('feishu'), z.const('dingtalk'), z.const('wecom'), z.const('wechat-scan')]).required(),
+  enabled: z.boolean().default(true),
+  appId: z.string().required(),
+  appSecret: z.string(),
+  appSecretRef: z.string(),
+  redirectUri: z.string().required(),
+  authorizeUrl: z.string(),
+  tokenUrl: z.string(),
+  userinfoUrl: z.string(),
+})
+
+/** Deployment knobs for the OAuth gate; every value can be sourced from `cordis.yml` or `!!js`. */
+export interface Config {
+  /** Login channels keyed by channel id. Empty disables the gate. */
+  channels: Record<string, ChannelConfig>
+  /** Case-insensitive staff numbers or provider user ids that resolve to the `admin` role; editable name fields never grant a role. */
+  adminUsers: string[]
+  /** Secret that pins the identity cookie across replicas; per-process random when unset. */
+  identitySecret?: string
+  /** Lifetime in seconds of the identity cookie; every login re-pins it. */
+  identityCookieMaxAgeSec: number
+  /** Upper bound on one OAuth HTTP exchange. */
+  oauthHttpTimeoutMs: number
+  /** TTL of one pending OAuth state. */
+  stateTtlMs: number
+  /** Cap on concurrently pending login attempts; oldest dropped first. */
+  maxPendingStates: number
+}
+
+export const Config: z<Config> = z.object({
+  channels: z.dict(ChannelSchema).default({}),
+  adminUsers: z.array(String).default([]),
+  identitySecret: z.string(),
+  identityCookieMaxAgeSec: z.number().min(60).default(86_400),
+  oauthHttpTimeoutMs: z.number().min(1).default(15_000),
+  stateTtlMs: z.number().min(1).default(600_000),
+  maxPendingStates: z.number().min(1).default(1_000),
+})
+
+/**
+ * OAuth identity plugin.
+ * - HTTP routes: /auth, /auth/login/:id, /auth/callback/:id, /auth/me
+ * - Identity cookie management
+ * - User info injection into SPA HTML
+ * @param ctx - plugin context.
+ * @param config - resolved gate configuration.
+ */
+export function apply(ctx: Context, config: Config): void {
+  const channels: Record<string, ChannelConfig> = config.channels
+  runtime = {
+    adminUsers: config.adminUsers.map(s => s.trim().toLowerCase()).filter(Boolean),
+    identitySecret: config.identitySecret,
+    identityCookieMaxAgeSec: config.identityCookieMaxAgeSec,
+    oauthHttpTimeoutMs: config.oauthHttpTimeoutMs,
+    stateTtlMs: config.stateTtlMs,
+    maxPendingStates: config.maxPendingStates,
+    enforcing: gateActive(channels),
+  }
+  // Request-time state stays at module scope because the WebServer handlers are plain
+  // functions; releasing it with the plugin keeps a reloaded gate from redeeming another
+  // configuration's pending OAuth states, cookie key, or admin allowlist.
+  ctx.effect(() => () => {
+    pendingStates.clear()
+    identityKeyCache = undefined
+    runtime = { ...DEFAULT_RUNTIME }
+  }, 'auth-gate: request state')
+  // A new secret invalidates any file-persisted key cached by an earlier apply() in this process.
+  if (config.identitySecret !== undefined && config.identitySecret !== '') {
+    identityKeyCache = Buffer.from(config.identitySecret, 'utf8')
+  }
+
+  // Publish request identity on the seam other plugins read, so they never
+  // reach into this plugin's cookie format or allowlist themselves.
+  new AuthIdentity(ctx)
+
+  ctx.inject(['webServer', 'connection'], (sctx) => {
+    // The authenticated entry URLs (launch-token carrying) that the Host's auth
+    // provider advertises on the WebServer seam, replacing the old Connection
+    // helper.
+    const entryUrlsFor = (origin: string): readonly string[] => {
+      const entries: WebEntryUrl[] = []
+      sctx.emit('webserver/entry-url', `${origin}/`, entries)
+      return entries.map(entry => entry.url)
+    }
+    // A single enabled channel links its login directly; several fall back to the /auth landing page.
+    const loginHref = loginEntryHref(channels)
+
+    // HTTP gate: identity cookie first, then the browser-session handshake that
+    // Connection would otherwise end with its dead-end 401.
+    sctx.on('webserver/request', (req, res, next) => {
+      if (!gateActive(channels)) return next()
+      const pathname = pathnameOf(req)
+      if (pathname === '/auth' || pathname.startsWith('/auth/')) return next()
+      if (pathname === '/manifest.webmanifest' || pathname === '/favicon.ico') return next()
+      if (identityOf(req) === undefined) {
+        res.writeHead(302, { location: '/auth' })
+        res.end()
+        return Promise.resolve()
+      }
+      const originForEntry = requestOrigin(req)
+      const entry = originForEntry === undefined ? undefined
+        : stalledEntryRedirect(entryUrlsFor(originForEntry), sctx.connection, req)
+      if (entry !== undefined) {
+        res.writeHead(302, {
+          'cache-control': 'no-store',
+          'location': entry,
+          'referrer-policy': 'no-referrer',
+        })
+        res.end()
+        return Promise.resolve()
+      }
+      return next()
+    })
+
+    // /auth/me — return current user info from identity cookie.
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/me', handler: (req, res) => {
+      const user = identityOf(req)
+      if (!user) { res.writeHead(401); res.end('not authenticated'); return }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(user))
+    } }))
+
+    // OAuth routes are the pre-login entry points; they must answer anonymous
+    // requests, so each declares `auth: 'anonymous'` to skip the browser-session
+    // admission every authenticated route requires. `/auth/me` stays `required`.
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth', auth: 'anonymous', handler: (req, res) => { landingHandler(channels, req, res) } }))
+    sctx.effect(() => sctx.webServer.register({ kind: 'prefix', path: '/auth/login', auth: 'anonymous', handler: (req, res) => { loginHandler(channels, req, res) } }))
+    sctx.effect(() => sctx.webServer.register({ kind: 'prefix', path: '/auth/callback', auth: 'anonymous', handler: (req, res) => callbackHandler(sctx, channels, req, res) }))
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/complete', auth: 'anonymous', handler: (req, res) => { completeHandler(req, res) } }))
+    // /auth/logout — drop the identity cookie and go straight to the login page.
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/logout', auth: 'anonymous', handler: (req, res) => {
+      clearIdentityCookie(req, res)
+      res.writeHead(302, { location: loginHref })
+      res.end()
+    } }))
+  })
+}
+
+/**
+ * GET /auth/complete — re-enter the application for a browser that already holds
+ * the identity cookie. The OAuth callback lands here, and so does a reader who
+ * kept an old bookmark; unsigned callers are sent back to `/auth`.
+ * @param req - request naming the authority and scheme the browser used.
+ * @param res - response to redirect.
+ */
+function completeHandler(req: IncomingMessage, res: ServerResponse): void {
+  const origin = requestOrigin(req)
+  if (identityOf(req) === undefined || origin === undefined) {
+    res.writeHead(303, { 'cache-control': 'no-store', location: '/auth' })
+    res.end()
+    return
+  }
+  // The identity cookie now answers the gate; the root re-enters through it and
+  // the stalled-entry heal mints the browser session when Connection needs one.
+  res.writeHead(303, {
+    'cache-control': 'no-store',
+    'location': '/',
+    'referrer-policy': 'no-referrer',
+  })
+  res.end()
+}

@@ -224,11 +224,12 @@ export type TypertForwardableEvent = {
 }[keyof Events]
 
 /**
- * Event and dispatch mode accepted by the Remote Event source. An `emit` entry
- * may declare readers of the resources its payload carries; an
+ * Event and dispatch mode accepted by the Remote Event source. An entry of
+ * either mode may declare readers of the resources its payload carries; an
  * entry without `resources` touches the built-in `global` resource. A
  * non-owner Peer receives an `emit` notification only after an access
- * decision and never receives a `waterfall`.
+ * decision; it receives a `waterfall` request only after the same decision
+ * and only after its principal kind declares `answers: true`.
  */
 export type TypertForwardableEventEntry = {
   [Event in keyof Events]: TypertForwardingMode<Event> extends infer Mode
@@ -239,7 +240,18 @@ export type TypertForwardableEventEntry = {
         readonly resources?: TypertResourceReaders<TypertEventParameters<Event>>
       }
       : Mode extends 'waterfall'
-        ? { readonly event: Event; readonly mode: Mode }
+        ? {
+          readonly event: Event
+          readonly mode: Mode
+          /**
+           * Readers of the resources the request names, called with the request
+           * as their only parameter: a waterfall's second argument is its own
+           * `next()` callback, which names no resource.
+           */
+          readonly resources?: TypertResourceReaders<
+            readonly [TypertEventParameters<Event>[0]]
+          >
+        }
         : never
     : never
 }[keyof Events]

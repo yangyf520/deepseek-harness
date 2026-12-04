@@ -182,6 +182,8 @@ function supersededCookieNames(headerValue: string | undefined, ownName: string)
 /**
  * Serialize the fixed browser-session attributes; generated names and values are cookie-safe
  * base64url. An empty value with a zero lifetime makes the browser delete the cookie of that name.
+ * `SameSite=Lax` rather than `Strict`: an external OAuth return leg is a cross-site top-level
+ * navigation, and browsers withhold a `Strict` cookie from the remaining GET hops of that chain.
  */
 function sessionCookie(
   name: string,
@@ -190,7 +192,7 @@ function sessionCookie(
   maxAgeSeconds: number,
   secure: boolean,
 ): string {
-  const attributes = `${name}=${value}; Max-Age=${String(maxAgeSeconds)}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=Strict`
+  const attributes = `${name}=${value}; Max-Age=${String(maxAgeSeconds)}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=Lax`
   return secure ? `${attributes}; Secure` : attributes
 }
 

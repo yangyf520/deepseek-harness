@@ -15,3 +15,21 @@ export function principalOf(invocation: RemoteInvocation | undefined): Principal
   const principal = invocation?.peer.principal
   return principal?.kind === 'owner' ? undefined : principal
 }
+
+/**
+ * Whether a Peer of this principal answers forwarded waterfall Remote events.
+ *
+ * The owner answers every interaction request. A deployment that gives other
+ * caller kinds their own Peers — several tenants behind one Host — merges
+ * `answers: true` into that principal kind's {@link PrincipalMap} entry, and
+ * the Gateway then routes the requests its access policy admits to those
+ * Peers instead of only to the owner.
+ * @param principal - identity fixed when the Peer was created.
+ * @returns true when the Gateway offers this principal's Peers forwarded
+ *   waterfall requests.
+ */
+export function answersWaterfalls(principal: Principal): boolean {
+  // oxlint-disable-next-line typescript/no-unnecessary-condition -- other packages merge non-owner kinds into PrincipalMap.
+  return principal.kind === 'owner'
+    || ('answers' in principal && Reflect.get(principal, 'answers') === true)
+}

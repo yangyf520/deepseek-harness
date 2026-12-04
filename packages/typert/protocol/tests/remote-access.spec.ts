@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 import {
   Remote,
   RemoteScope,
+  answersWaterfalls,
   principalOf,
   remoteMethods,
   type PeerScope,
@@ -29,6 +30,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface PrincipalMap {
     /** Test-only non-owner caller shared by the access specs. */
     'test-guest': { readonly kind: 'test-guest'; readonly guest: string }
+    /** Test-only non-owner kind that answers forwarded waterfalls. */
+    'test-answering': { readonly kind: 'test-answering'; readonly answers: true }
   }
   interface TypertLookupMap {
     protocolAccessAgent: TypertLookup<AccessFixtureAgent, WireSessionId>
@@ -69,6 +72,14 @@ describe('principalOf', () => {
     expect(principalOf(invocationAs(GUEST))).toBe(GUEST)
     const lookalike = JSON.parse('{"kind":"Owner"}') as Principal
     expect(principalOf(invocationAs(lookalike))).toBe(lookalike)
+  })
+})
+
+describe('answersWaterfalls', () => {
+  it('answers for the owner and for a non-owner kind that declares it', () => {
+    expect(answersWaterfalls(OWNER)).toBe(true)
+    expect(answersWaterfalls(GUEST)).toBe(false)
+    expect(answersWaterfalls({ kind: 'test-answering', answers: true })).toBe(true)
   })
 })
 
