@@ -14,6 +14,8 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import RemoteAccessService, {
+  ALL_EVENTS,
+  ALL_RESOURCES,
   REMOTE_ACCESS_SNAPSHOT_KEY,
   type RemoteAccessBinding,
   type RemoteAccessCondition,
@@ -224,6 +226,80 @@ describe('RemoteAccessService.decide', () => {
     expect(access.decide(ask(GUEST, 'notes/write', GLOBAL))).toEqual({ kind: 'allow' })
     policy.hold(GUEST, { role: SHELF_WRITER, resource: ROOM })
     expect(access.decide(ask(GUEST, 'notes/write', GLOBAL))).toEqual({ kind: 'deny', reason: 'no-allow' })
+  })
+
+  it('lets a wildcard role allow every endpoint on its resource but no event action', async () => {
+    const { ctx, access } = await setup()
+    const policy = new GuestPolicy()
+    access.registerPolicy('test-guest', policy)
+    policy.hold(GUEST, { role: { name: 'test:all', resource: 'test-shelf', actions: ['*'] }, resource: ROOM })
+    await expect(call(ctx, GUEST, 'read')).rejects.toMatchObject({ details: { reason: 'no-allow' } })
+    expect(access.decide(ask(GUEST, 'notes/read', ROOM))).toEqual({ kind: 'allow' })
+    expect(access.decide(ask(GUEST, 'event:notes/changed', ROOM))).toEqual({ kind: 'deny', reason: 'no-allow' })
+    // The snapshot records the wildcard itself, so it covers endpoints registered after the snapshot was read.
+    expect(access.snapshotFor(GUEST)).toEqual({
+      type: 'baseline', owner: false, grants: [{ resource: ROOM, actions: ['*'] }],
+    })
+  })
+
+  it('covers every resource of a kind and lets its condition name the instances', async () => {
+    const { access } = await setup()
+    const mine = vi.fn<RemoteAccessCondition<'test-shelf'>>(({ resource }) =>
+      resource.id === 'r1' ? { kind: 'allow' } : { kind: 'deny', reason: 'not-yours' })
+    access.registerPolicy('test-guest', {
+      bindings: () => [
+        { role: SHELF_READER, resource: { kind: 'test-shelf' }, condition: mine },
+        { role: READER, resource: GLOBAL },
+      ],
+    })
+    expect(access.decide(ask(GUEST, 'notes/read', ROOM))).toEqual({ kind: 'allow' })
+    expect(access.decide(ask(GUEST, 'notes/read', ROOM2))).toEqual({ kind: 'deny', reason: 'not-yours' })
+    expect(mine).toHaveBeenCalledTimes(2)
+    // A kind-wide binding names no concrete resource, so the snapshot lists only the global grant.
+    expect(access.snapshotFor(GUEST)).toEqual({
+      type: 'baseline', owner: false, grants: [{ resource: GLOBAL, actions: ['notes/read', 'notes/rooms', 'notes/write'] }],
+    })
+  })
+
+  it('answers endpoint actions on every resource and never answers an event', async () => {
+    const { access } = await setup()
+    access.registerPolicy('test-guest', {
+      bindings: () => [
+        { role: { name: 'test:any', actions: ['*'] }, resource: ALL_RESOURCES },
+        { role: { name: 'test:any-events', actions: [ALL_EVENTS] }, resource: ALL_RESOURCES },
+        { role: READER, resource: GLOBAL },
+      ],
+    })
+    expect(access.decide(ask(GUEST, 'notes/read', ROOM))).toEqual({ kind: 'allow' })
+    expect(access.decide(ask(GUEST, 'notes/write', DESK))).toEqual({ kind: 'allow' })
+    // An event names the resource it addresses, so neither all-resource binding answers it.
+    expect(access.decide(ask(GUEST, 'event:notes/changed', ROOM))).toEqual({ kind: 'deny', reason: 'no-allow' })
+    expect(access.snapshotFor(GUEST)).toEqual({
+      type: 'baseline',
+      owner: false,
+      grants: [
+        { resource: ALL_RESOURCES, actions: ['*'] },
+        { resource: GLOBAL, actions: ['notes/read', 'notes/rooms', 'notes/write'] },
+      ],
+    })
+  })
+
+  it('covers every forwarded event of the resources one binding names and no endpoint', async () => {
+    const { access } = await setup()
+    access.registerPolicy('test-guest', {
+      bindings: () => [{
+        role: { name: 'test:events', resource: 'test-shelf', actions: [ALL_EVENTS] },
+        resource: { kind: 'test-shelf' },
+        condition: (({ resource }) => resource.id === 'r1'
+          ? { kind: 'allow' }
+          : { kind: 'deny', reason: 'not-yours' }) satisfies RemoteAccessCondition<'test-shelf'>,
+      }],
+    })
+    expect(access.decide(ask(GUEST, 'event:notes/changed', ROOM))).toEqual({ kind: 'allow' })
+    expect(access.decide(ask(GUEST, 'event:notes/changed', ROOM2))).toEqual({ kind: 'deny', reason: 'not-yours' })
+    // `ALL_EVENTS` covers events only, so the role never answers an endpoint call.
+    expect(access.decide(ask(GUEST, 'notes/read', ROOM))).toEqual({ kind: 'deny', reason: 'no-allow' })
+    expect(access.snapshotFor(GUEST)).toEqual({ type: 'baseline', owner: false, grants: [] })
   })
 
   it('requires the action on every resource of the target', async () => {

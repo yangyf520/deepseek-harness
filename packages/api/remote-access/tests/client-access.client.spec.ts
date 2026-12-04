@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { HostObservable, RootStandardSourceContribution } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { TypertRemoteContribution, TypertResource } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteAccessFrame, RemoteAccessGrant } from '../src/types.ts'
+import { ALL_RESOURCES } from '../src/types.ts'
 import { ClientAccessState, parseInjectedBaseline, type Baseline } from '../src/client/state.ts'
 import { mountAccess } from '../src/client/mount.ts'
 import { whenAllowed } from '../src/client/when-allowed.ts'
@@ -105,6 +106,21 @@ describe('ClientAccessState', () => {
     state.update({ type: 'remove', resource: { kind: 'global' } })
     expect(listener).toHaveBeenCalledTimes(6)
     expect(state.global('session/create').getSnapshot()).toBe(false)
+  })
+
+  it('answers every resource from an all-resource grant and replaces it on update', () => {
+    const state = new ClientAccessState()
+    const baseline: Baseline = { type: 'baseline', owner: false, grants: [{ resource: ALL_RESOURCES, actions: ['*'] }] }
+    expect(parseInjectedBaseline(JSON.parse(JSON.stringify(baseline)))).toEqual(baseline)
+    state.replace(baseline)
+    expect(state.global('session/list').getSnapshot()).toBe(true)
+    expect(state.resource('test-shelf', 's1', 'session/fork').getSnapshot()).toBe(true)
+    expect(state.resource('test-desk', 'd1', 'workspace/follow').getSnapshot()).toBe(true)
+    state.update({ type: 'upsert', grant: { resource: ALL_RESOURCES, actions: ['session/fork'] } })
+    expect(state.resource('test-desk', 'd1', 'workspace/follow').getSnapshot()).toBe(false)
+    expect(state.resource('test-desk', 'd1', 'session/fork').getSnapshot()).toBe(true)
+    state.update({ type: 'remove', resource: ALL_RESOURCES })
+    expect(state.resource('test-desk', 'd1', 'session/fork').getSnapshot()).toBe(false)
   })
 
   it('applies a baseline of many grants of one kind in one pass and notifies once', () => {

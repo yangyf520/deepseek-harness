@@ -57,6 +57,7 @@ function remoteEventSource(ctx: Context): TypertRemoteEventSource {
           queue.push({ event, args: assertJsonArgs(event, args), ...resources === undefined ? {} : { resources } })
         }) as never)
       }
+      const resources = 'resources' in entry ? entry.resources : undefined
       return ctx.on(event as never, (function (
         this: unknown,
         request: object,
@@ -72,6 +73,7 @@ function remoteEventSource(ctx: Context): TypertRemoteEventSource {
           queue,
           event,
           request,
+          resources,
           { value: agent.ctx, subject: agent, agentId: agent.id },
           next,
         )
@@ -139,6 +141,7 @@ function forwardWaterfall(
   queue: RemoteEventQueue,
   event: string,
   request: object,
+  resources: TypertRemoteEventInvocation['resources'],
   context: TypertRemoteEventInvocation['context'],
   next: () => unknown,
 ): Promise<unknown> {
@@ -146,6 +149,7 @@ function forwardWaterfall(
   const dispatch: TypertRemoteEventInvocation = {
     event,
     request,
+    ...resources === undefined ? {} : { resources },
     context,
     resolve: (outcome: TypertRemoteEventOutcome) => {
       if (outcome.kind === 'result') {

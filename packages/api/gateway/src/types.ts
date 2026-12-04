@@ -67,6 +67,12 @@ export interface TypertRemoteEventInvocation {
   readonly event: string
   /** Sole request argument before the waterfall's `next()` callback. */
   readonly request: object
+  /**
+   * Readers of the resources the request names, keyed by resource kind and
+   * called with the request as their only parameter. Absent or empty for a
+   * request that touches the global resource.
+   */
+  readonly resources?: Readonly<Record<string, TypertResourceReader>>
   readonly context: TypertRemoteEventContext
   /** Resume the source's Cordis listener with a Client result or `next()`. */
   readonly resolve: (outcome: TypertRemoteEventOutcome) => void

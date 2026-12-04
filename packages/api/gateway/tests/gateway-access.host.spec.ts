@@ -38,6 +38,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface PrincipalMap {
     /** Test-only non-owner caller shared by the access specs. */
     'test-guest': { readonly kind: 'test-guest'; readonly guest: string }
+    /** Test-only non-owner kind whose Peers answer forwarded waterfalls. */
+    'test-tenant': { readonly kind: 'test-tenant'; readonly tenant: string; readonly answers: true }
   }
   interface TypertLookupMap {
     gatewayAccessAgent: TypertLookup<AccessAgent, string>
@@ -57,6 +59,7 @@ type Guest = PrincipalMap['test-guest']
 
 const OWNER: Principal = { kind: 'owner' }
 const GUEST: Guest = { kind: 'test-guest', guest: 'gateway' }
+const TENANT: Principal = { kind: 'test-tenant', tenant: 'acme', answers: true }
 const GLOBAL = { kind: 'global' } as const
 const shelf = (id: string) => ({ kind: 'test-shelf', id }) as const
 const desk = (id: string) => ({ kind: 'test-desk', id }) as const
@@ -779,6 +782,98 @@ describe('Gateway forwarded events for non-owner Peers', () => {
     abort.abort()
     await guestEvents.return?.()
     await ownerEvents.return?.()
+  })
+
+  it('answers a forwarded waterfall only on the resources its access policy admits', async () => {
+    const { ctx } = await setup({ connection: true })
+    const held: readonly RemoteAccessBinding[] = [{
+      role: { name: 'test:tenant', resource: 'test-shelf', actions: ['event:fixture/ask'] },
+      resource: shelf('s1'),
+    }]
+    ctx.remoteAccess.registerPolicy('test-tenant', { bindings: () => held })
+    const decide = vi.spyOn(RemoteAccessService.prototype, 'decide')
+    const push = eventSource(ctx)
+    const agentCtx = ctx.extend({})
+    const subject = {}
+    const settled = vi.fn()
+    const ask = (agentId: string, shelfId: string): void => {
+      push({
+        event: 'fixture/ask',
+        request: { question: shelfId, agent: subject },
+        resources: shelfId === 'unreadable'
+          ? { 'test-shelf': (): never => { throw new Error('unreadable') } }
+          : { 'test-shelf': (request: { readonly question: string }) => request.question },
+        context: { value: agentCtx, subject, agentId },
+        resolve: settled,
+        reject: settled,
+      })
+    }
+    const tenant = ctx.connection.createPeer({ principal: TENANT })
+    const abort = new AbortController()
+    const empty = (async function* () {})()
+    const events = (await ctx.typertGateway.wireStream.open('$events', { args: {} }, empty, tenant, abort.signal))[Symbol.asyncIterator]()
+    const ready = await events.next()
+    expect(ready.value).toMatchObject({ type: 'ready', host: { home: '/fixture' } })
+    // An answering non-owner Peer counts as a live Client.
+    expect(ctx.typertGateway.hasLiveClient()).toBe(true)
+    const clientId: unknown = Reflect.get(ready.value as object, 'clientId')
+    /** Report one delivered request's outcome through the same Peer. */
+    const report = async (frame: unknown): Promise<unknown> => {
+      const eventId: unknown = Reflect.get(frame as object, 'eventId')
+      const response = await ctx.connection.createSharedFetchHandler('/api').fetch(
+        new Request('http://host/api/$events/result', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'rpc-tenant-result',
+            method: '$events/result',
+            payload: {
+              args: {
+                clientId,
+                eventId,
+                outcome: { kind: 'result', value: { accepted: true } },
+              },
+            },
+          }),
+        }),
+        tenant,
+      )
+      const result: unknown = await response.json()
+      return result
+    }
+
+    ask('agent-1', 's1')
+    ask('agent-2', 's2')
+    ask('agent-3', 'unreadable')
+    ask('agent-4', 's1')
+    // Only the requests on the bound shelf arrive: the unbound one is denied and the unreadable one names no resource.
+    const first = await events.next()
+    expect(first).toMatchObject({ value: { type: 'waterfall', event: 'fixture/ask', agentId: 'agent-1' } })
+    const answered = await events.next()
+    expect(answered).toMatchObject({ value: { type: 'waterfall', event: 'fixture/ask', agentId: 'agent-4' } })
+    expect(decide.mock.calls.map(([request]) => request)).toEqual([
+      { principal: TENANT, action: 'event:fixture/ask', resources: [shelf('s1')] },
+      { principal: TENANT, action: 'event:fixture/ask', resources: [shelf('s2')] },
+      { principal: TENANT, action: 'event:fixture/ask', resources: [shelf('s1')] },
+    ])
+
+    // An answering non-owner Peer reports the result of its own delivery.
+    await expect(report((first as { value: unknown }).value)).resolves.toMatchObject({ result: { ok: true } })
+    await expect(report((answered as { value: unknown }).value)).resolves.toMatchObject({ result: { ok: true } })
+    expect(ctx.typertGateway.getPendingRemoteEvents()).toEqual([
+      { event: 'fixture/ask', agentId: 'agent-2' },
+      { event: 'fixture/ask', agentId: 'agent-3' },
+    ])
+
+    // A Peer that joins later is offered the pending requests it may answer, and none it may not.
+    const late = (await ctx.typertGateway.wireStream.open('$events', { args: {} }, empty, tenant, abort.signal))[Symbol.asyncIterator]()
+    await expect(late.next()).resolves.toMatchObject({ value: { type: 'ready' } })
+    ask('agent-5', 's1')
+    await expect(late.next()).resolves.toMatchObject({ value: { type: 'waterfall', event: 'fixture/ask', agentId: 'agent-5' } })
+    abort.abort()
+    await events.return?.()
+    await late.return?.()
   })
 
   it('delivers a global event that a global role lists, and drops one whose resource is missing without asking remoteAccess', async () => {

@@ -841,39 +841,43 @@ export function DirectoryBrowser({ open, listDirectory, createDirectory, onOpen,
                     * the editor, and the pencil glyph parked at its right
                     * edge (with the same tooltip) is what says so — an
                     * invisible target the operator must guess at is the one
-                    * way into typing a path. */}
-                  <button
-                    type="button"
-                    className={css.crumbEditZone}
-                    aria-label={t('browser.editPath')}
-                    title={t('browser.editPath')}
-                    // Stays available with no listed level: when the home
-                    // listing itself fails, typing an absolute path is the one
-                    // remaining way forward.
-                    disabled={parentInert}
-                    ref={editZoneRef}
-                    onClick={() => {
-                    // Opening the editor supersedes any pending listing: a
-                    // settlement landing before the first keystroke would
-                    // otherwise close the editor via navigate's draft reset.
-                      supersede()
-                      setLoading(false)
-                      previewSuspended.current = false
-                      // Seed with a trailing separator so typing immediately
-                      // continues into child names (and prefix-filters below).
-                      // No listed level means nothing to seed from (the editor
-                      // is the recovery path for a failed home listing).
-                      if (parent === null) {
-                        setPathDraft('')
-                        return
-                      }
-                      const base = selected?.path ?? parent.path
-                      const sep = separatorOf(parent)
-                      setPathDraft(base.endsWith(sep) ? base : `${base}${sep}`)
-                    }}
-                  >
-                    <IconEditOutlineRegular size={14} className={css.crumbEditGlyph} />
-                  </button>
+                    * way into typing a path. Hidden when the backend fenced
+                    * the reachable paths (`pathReadOnly`), because typing an
+                    * absolute path outside the fence can only fail. */}
+                  {parent?.pathReadOnly !== true && (
+                    <button
+                      type="button"
+                      className={css.crumbEditZone}
+                      aria-label={t('browser.editPath')}
+                      title={t('browser.editPath')}
+                      // Stays available with no listed level: when the home
+                      // listing itself fails, typing an absolute path is the one
+                      // remaining way forward.
+                      disabled={parentInert}
+                      ref={editZoneRef}
+                      onClick={() => {
+                        // Opening the editor supersedes any pending listing: a
+                        // settlement landing before the first keystroke would
+                        // otherwise close the editor via navigate's draft reset.
+                        supersede()
+                        setLoading(false)
+                        previewSuspended.current = false
+                        // Seed with a trailing separator so typing immediately
+                        // continues into child names (and prefix-filters below).
+                        // No listed level means nothing to seed from (the editor
+                        // is the recovery path for a failed home listing).
+                        if (parent === null) {
+                          setPathDraft('')
+                          return
+                        }
+                        const base = selected?.path ?? parent.path
+                        const sep = separatorOf(parent)
+                        setPathDraft(base.endsWith(sep) ? base : `${base}${sep}`)
+                      }}
+                    >
+                      <IconEditOutlineRegular size={14} className={css.crumbEditGlyph} />
+                    </button>
+                  )}
                 </>
               )
               : (

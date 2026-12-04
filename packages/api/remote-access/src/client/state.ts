@@ -5,7 +5,8 @@
  */
 
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { RemoteAccessFrame, RemoteAccessGrant, RemoteAccessResource } from '../types.ts'
+import type { RemoteAccessFrame, RemoteAccessGrant, RemoteAccessResourcePattern } from '../types.ts'
+import { ALL_ENDPOINTS, ALL_RESOURCES } from '../types.ts'
 
 /** Actions allowed per resource identity, for one declared resource kind. */
 type KindGrants = ReadonlyMap<string, ReadonlySet<string>>
@@ -17,6 +18,8 @@ type AccessSnapshot =
   | {
     readonly kind: 'granted'
     readonly global: ReadonlySet<string>
+    /** Endpoint actions allowed on every resource, from a binding on {@link ALL_RESOURCES}. */
+    readonly any: ReadonlySet<string>
     readonly resources: ReadonlyMap<string, KindGrants>
   }
 
@@ -52,9 +55,9 @@ function isGrant(value: unknown): value is RemoteAccessGrant {
   return Array.isArray(actions) && actions.every(action => typeof action === 'string')
 }
 
-function isResource(value: unknown): value is RemoteAccessResource {
+function isResource(value: unknown): value is RemoteAccessResourcePattern {
   if (!isRecord(value) || typeof value['kind'] !== 'string') return false
-  return value['kind'] === 'global' || typeof value['id'] === 'string'
+  return value['kind'] === ALL_RESOURCES.kind || value['kind'] === 'global' || typeof value['id'] === 'string'
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -106,9 +109,14 @@ export class ClientAccessState {
       return
     }
     let global: ReadonlySet<string> = new Set()
+    let any: ReadonlySet<string> = new Set()
     const resources = new Map<string, Map<string, ReadonlySet<string>>>()
     // The baseline is unpublished, so its maps are filled in place.
     for (const { resource, actions } of frame.grants) {
+      if (resource.kind === ALL_RESOURCES.kind) {
+        any = new Set(actions)
+        continue
+      }
       if (resource.kind === 'global') {
         global = new Set(actions)
         continue
@@ -120,7 +128,7 @@ export class ClientAccessState {
       }
       grants.set(resource.id, new Set(actions))
     }
-    this.publish({ kind: 'granted', global, resources })
+    this.publish({ kind: 'granted', global, any, resources })
   }
 
   /**
@@ -183,7 +191,8 @@ function answer(snapshot: AccessSnapshot, kind: string, id: string, action: stri
       return true
     case 'granted': {
       const allowed = kind === GLOBAL_KEY ? snapshot.global : snapshot.resources.get(kind)?.get(id)
-      return allowed?.has(action) ?? false
+      if (allowed?.has(action) === true) return true
+      return snapshot.any.has(action) || (snapshot.any.has(ALL_ENDPOINTS) && !action.startsWith('event:'))
     }
     /* v8 ignore next -- closed union. */
     default:
@@ -193,6 +202,7 @@ function answer(snapshot: AccessSnapshot, kind: string, id: string, action: stri
 
 function withGrant(snapshot: GrantedSnapshot, grant: RemoteAccessGrant, remove = false): GrantedSnapshot {
   const resource = grant.resource
+  if (resource.kind === ALL_RESOURCES.kind) return { ...snapshot, any: new Set(grant.actions) }
   if (resource.kind === 'global') return { ...snapshot, global: new Set(grant.actions) }
   const resources = new Map(snapshot.resources)
   const grants = new Map(resources.get(resource.kind))

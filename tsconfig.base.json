@@ -515,6 +515,7 @@
       "@deepseek-ai/dsh-webhook/types": ["./packages/experimental/webhook/src/types.ts"],
       "@deepseek-ai/dsh-host-auth-gate": ["./packages/host/auth-gate/src/index.ts"],
       "@deepseek-ai/dsh-host-auth-gate/client": ["./packages/host/auth-gate/src/client/index.ts"],
+      "@deepseek-ai/dsh-host-auth-tenant": ["./packages/host/auth-tenant/src/index.ts"],
       "@deepseek-ai/dsh-tool-document-tools": ["./packages/tools/document-tools/src/index.ts"],
       "@deepseek-ai/dsh-tool-wiki-tools": ["./packages/tools/wiki-tools/src/index.ts"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths

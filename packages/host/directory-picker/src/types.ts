@@ -36,4 +36,11 @@ export interface DirectoryListing {
    * the name-sorted tail (hidden rows count toward the bound).
    */
   truncated: boolean
+  /**
+   * When true, the backend has narrowed the reachable set of paths (for example,
+   * a tenant fence) and typing an absolute path outside the listed scope would
+   * fail; the browse client hides its path-edit affordance so the user is not
+   * invited into a dead end. Absent means the path is freely editable.
+   */
+  pathReadOnly?: boolean
 }

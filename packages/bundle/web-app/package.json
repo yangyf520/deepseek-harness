@@ -154,6 +154,7 @@
     "@deepseek-ai/dsh-git-guard": "workspace:*",
     "@deepseek-ai/dsh-harness-dev-context": "workspace:*",
     "@deepseek-ai/dsh-host-auth-gate": "workspace:*",
+    "@deepseek-ai/dsh-host-auth-tenant": "workspace:*",
     "@deepseek-ai/dsh-host-directory-picker-auto": "workspace:*",
     "@deepseek-ai/dsh-host-directory-picker-browse": "workspace:*",
     "@deepseek-ai/dsh-host-directory-picker-native": "workspace:*",

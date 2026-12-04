@@ -708,6 +708,7 @@
     { "path": "./packages/db/tool-db" },
     { "path": "./packages/guard/git-guard" },
     { "path": "./packages/host/auth-gate" },
+    { "path": "./packages/host/auth-tenant" },
     { "path": "./packages/tools/document-tools" },
     { "path": "./packages/tools/wiki-tools" },
     { "path": "./apps/cli" },

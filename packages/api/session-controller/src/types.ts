@@ -704,6 +704,15 @@ declare module '@deepseek-ai/cordis' {
      * @param message - user-safe failure chain.
      */
     'api-session/error'(sessionId: SessionId, message: string): void
+    /**
+     * Name the project directory of one new Session whose request carries neither
+     * a Workspace nor a cwd. A deployment whose callers own separate directories
+     * answers with the caller's own directory instead of the Host's.
+     * @mode waterfall
+     * @param fallback - the Host process's project directory.
+     * @param next - delegate to the remaining listeners, answering `fallback` at the end.
+     */
+    'api-session/create-cwd'(fallback: string, next: () => Promise<string>): Promise<string>
   }
 }
 

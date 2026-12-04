@@ -19,14 +19,16 @@ import type {} from '@deepseek-ai/dsh-web/types'
 /**
  * Host events this application forwards without renaming. The explicit mode is
  * both the Host dispatch strategy and the legal key set of `ctx.remote.$on`.
- * An `emit` entry declares readers of the resources its payload carries, or
- * none to touch the built-in `global` resource; it reaches a non-owner Peer
- * only when access control allows it. Each notification names one resource
- * identity or none, and collection changes travel on follow streams instead.
+ * An entry of either mode declares readers of the resources its payload
+ * carries, or none to touch the built-in `global` resource; it reaches a
+ * non-owner Peer only when access control allows it. A `waterfall` entry
+ * reaches an answering Peer only for the resources its request names. Each
+ * notification names one resource identity or none, and collection changes
+ * travel on follow streams instead.
  */
 export const API_REMOTE_FORWARDED_EVENTS = [
   { event: 'agent-preset/selected', mode: 'emit' },
-  { event: 'approval/request', mode: 'waterfall' },
+  { event: 'approval/request', mode: 'waterfall', resources: { session: request => request.agent.id } },
   { event: 'api-session/activity', mode: 'emit', resources: { session: (sessionId): SessionId => sessionId } },
   { event: 'api-session/added', mode: 'emit', resources: { session: (summary): SessionId => summary.sessionId } },
   { event: 'api-session/error', mode: 'emit', resources: { session: (sessionId): SessionId => sessionId } },
@@ -54,6 +56,11 @@ export const API_REMOTE_FORWARDED_EVENTS = [
   { event: 'plugin-market/changed', mode: 'emit' },
   { event: 'settings/document-updated', mode: 'emit' },
   { event: 'schedule/changed', mode: 'emit' },
-  { event: 'user-questions/request', mode: 'waterfall' },
+  {
+    event: 'user-questions/request',
+    mode: 'waterfall',
+    // The Agent is optional on this payload; a request without one names no resource and reaches no non-owner Peer.
+    resources: { session: request => request.agent?.id },
+  },
   { event: 'web/providers-changed', mode: 'emit' },
 ] as const satisfies readonly TypertForwardableEventEntry[]

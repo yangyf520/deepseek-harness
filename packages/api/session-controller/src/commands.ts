@@ -130,7 +130,15 @@ export class SessionCommandController {
         })
       }
     }
-    const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
+    // A caller scope that owns per-caller directories answers the waterfall with
+    // the directory a new Session of its own runs in; the Host directory is the
+    // single-caller answer.
+    const fallbackCwd = await this.ctx.waterfall(
+      'api-session/create-cwd',
+      this.defaultCwd,
+      () => Promise.resolve(this.defaultCwd),
+    )
+    const cwd = workspace?.path ?? request.cwd ?? fallbackCwd
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
