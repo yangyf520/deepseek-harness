@@ -7,6 +7,7 @@ import type { DocumentPreviewProps } from '../document/contract.ts'
 import { LoadingIndicator } from '../LoadingIndicator.tsx'
 import { createHtmlDocument } from './bootstrap.ts'
 import { createBasicHtmlDocument } from './basic-document.ts'
+import { readThemeBridge } from './theme-bridge.ts'
 import { packHtml } from './pack.ts'
 import { createReadHtmlRelative } from './read-relative.ts'
 import type { ReadHtmlRelated } from './read-relative.ts'
@@ -31,9 +32,29 @@ type FrameInput = Pick<HtmlBodyProps, 'resourceAddress' | 'readRelated' | 'addRe
 
 type FrameState = Pick<FrameInput, 'data' | 'readRelated'> & { readonly url: string | undefined }
 
+/** Dark-palette marker `ui-layout`'s presenter toggles on the body. */
+const DARK_ATTRIBUTE = 'data-ds-dark-theme'
+
+/**
+ * The surface the Host is presenting, re-read whenever its palette marker changes.
+ * A preview carries resolved values, so a new theme invalidates the document built for
+ * the one before it.
+ * @returns declarations to bake into every document this renderer produces.
+ */
+function useThemeBridge(): string {
+  const [bridge, setBridge] = useState<string>(readThemeBridge)
+  useEffect(() => {
+    const observer = new MutationObserver(() => { setBridge(readThemeBridge()) })
+    observer.observe(document.body, { attributes: true, attributeFilter: [DARK_ATTRIBUTE] })
+    return () => { observer.disconnect() }
+  }, [])
+  return bridge
+}
+
 /** One mounted file owns its root Blob; replacing content also replaces the browsing context. */
 function HtmlFrame({ data, resourceAddress, readRelated, addResource, setResources, signal, frameName, t }: FrameInput & { t: HtmlBodyProps['t'] }): ReactNode {
   const [frame, setFrame] = useState<FrameState>()
+  const theme = useThemeBridge()
   useEffect(() => {
     const controller = new AbortController()
     const resources = new Set<string>()
@@ -46,7 +67,7 @@ function HtmlFrame({ data, resourceAddress, readRelated, addResource, setResourc
       try {
         const bundle = await packHtml(data, readRelative, controller.signal)
         controller.signal.throwIfAborted()
-        const html = createHtmlDocument(bundle)
+        const html = createHtmlDocument(bundle, theme)
         url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
         setFrame({ data, readRelated, url })
       } catch {
@@ -59,7 +80,7 @@ function HtmlFrame({ data, resourceAddress, readRelated, addResource, setResourc
       controller.abort()
       if (url !== undefined) URL.revokeObjectURL(url)
     }
-  }, [data, readRelated, resourceAddress, addResource, setResources, signal])
+  }, [data, readRelated, resourceAddress, addResource, setResources, signal, theme])
 
   if (frame?.data !== data || frame.readRelated !== readRelated) {
     return <LoadingIndicator label={t('loading')} />
@@ -90,14 +111,15 @@ export function HtmlBody({
 
 /** Static preview mounts a separate browsing context so a mode change retires running scripts. */
 function BasicHtmlFrame({ data, frameName, t }: Pick<FrameInput, 'data' | 'frameName'> & { t: HtmlBodyProps['t'] }): ReactNode {
+  const theme = useThemeBridge()
   const html = useMemo(() => {
     try {
-      return createBasicHtmlDocument(data)
+      return createBasicHtmlDocument(data, theme)
     } catch {
       // Malformed UTF-8 files cannot produce a document.
       return undefined
     }
-  }, [data])
+  }, [data, theme])
   if (html === undefined) return <p className={css.status} role="alert">{t('failed')}</p>
   return <iframe name={frameName} className={css.frame} srcDoc={html} sandbox="" title={t('frame')} data-html-preview />
 }

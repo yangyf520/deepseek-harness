@@ -1,0 +1,212 @@
+.root {
+  --audit-split-left: 30%;
+  --audit-split-min: 240px;
+
+  position: relative; /* anchors the seam, which straddles the track boundary */
+  display: grid;
+  grid-template-columns: max(var(--audit-split-min), var(--audit-split-left)) minmax(0, 1fr);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--dsw-alias-border-l4);
+}
+
+/* The seam takes no track: the hit target reaches 4px into each pane and the
+   findings border stays the only visible rule until the handle is used. */
+.splitter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: max(var(--audit-split-min), var(--audit-split-left));
+  z-index: 2;
+  width: 8px;
+  margin-left: -4px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.splitter::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3.5px;
+  width: 1px;
+  background: var(--dsw-alias-label-caption);
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+@media (hover: hover) {
+  .splitter:hover::after {
+    opacity: 1;
+  }
+}
+
+.splitter:focus-visible::after,
+.root[data-resizing] .splitter::after {
+  opacity: 1;
+}
+
+.root[data-resizing] {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.findings,
+.document {
+  min-width: 0;
+  min-height: 0;
+}
+
+.findings {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--dsw-alias-fill-secondary);
+  border-right: 1px solid var(--dsw-alias-border-l4);
+}
+
+.document {
+  overflow: auto;
+}
+
+.findingsHeader {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: block;
+  box-sizing: border-box;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l4);
+  background: var(--dsw-alias-bg-base);
+}
+
+.headerOverview {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.titleGroup,
+.headerActions,
+.filters {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+}
+
+.titleGroup {
+  flex: 0 1 auto;
+}
+
+.filters {
+  justify-content: flex-end;
+  overflow-x: auto;
+}
+
+.filterButton,
+.filterActive {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  height: 21px;
+  padding: 0 6px;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-base);
+}
+
+.filterButton span,
+.filterActive span {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 9px;
+}
+
+.filterActive {
+  color: var(--dsw-alias-state-business-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l4));
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, var(--dsw-alias-bg-base));
+}
+
+.findingsTitle {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.findingsList {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 12px;
+  min-height: 0;
+  padding: 12px;
+  overflow: auto;
+  scrollbar-width: none;
+}
+
+.findingsList::-webkit-scrollbar {
+  display: none;
+}
+
+.findingItem {
+  cursor: pointer;
+  border-radius: var(--dsw-radius-sm);
+  transition: opacity 140ms ease, box-shadow 140ms ease;
+}
+
+.findingDecided:not(.findingSelected) {
+  opacity: 0.78;
+}
+
+.findingSelected {
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-business-primary);
+}
+
+.findingsSummary {
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.document {
+  padding: 0 0 16px;
+  background: var(--dsw-alias-fill-secondary);
+}
+
+@media (max-width: 720px) {
+  .root {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+
+  .splitter {
+    display: none;
+  }
+
+  .findings,
+  .document {
+    overflow: visible;
+  }
+
+  .findingsList {
+    overflow: visible;
+  }
+
+  .findings {
+    border-right: 0;
+    border-bottom: 1px solid var(--dsw-alias-border-l4);
+  }
+}
