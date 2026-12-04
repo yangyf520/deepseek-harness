@@ -86,6 +86,13 @@ export interface StdioConfig {
   expandTemplates: boolean
   /** Fail plugin activation when the initial connection or tool synchronization fails. */
   failOnStartupError: boolean
+  /**
+   * MCP protocol revision negotiation. `'auto'` sends a `server/discover` probe before the
+   * handshake and falls back to the plain 2025 handshake on a legacy server; `'legacy'` skips
+   * the probe. A server that answers an unknown method with HTTP 401 or 403 ends `'auto'` as a
+   * connection failure, so such a server needs `'legacy'`.
+   */
+  versionNegotiation: 'auto' | 'legacy'
   /** Maximum UTF-8 bytes of attributed server instructions (default 32768). */
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */
@@ -122,6 +129,8 @@ export interface StreamableHttpConfig {
   expandTemplates: boolean
   /** Fail plugin activation when the initial connection or tool synchronization fails. */
   failOnStartupError: boolean
+  /** Protocol revision negotiation mode; see {@link StdioConfig.versionNegotiation}. */
+  versionNegotiation: 'auto' | 'legacy'
   /** Maximum UTF-8 bytes of attributed server instructions (default 32768). */
   maxInstructionBytes?: number
   /** Automatic reconnect policy after a lost connection; omission uses the defaults. */

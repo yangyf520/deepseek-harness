@@ -194,6 +194,25 @@
     - id: mcp-account
       name: '@deepseek-ai/dsh-mcp-account'
 
+    # Per-user gateway access: discovers the virtual servers the signed-in
+    # tenant may reach and mounts one MCP client per server inside that
+    # session's agent scope. No virtual server is named here; the gateway's
+    # list endpoint decides, and each tenant's grant is separate. Sign-in runs
+    # through the browser authorization-code flow by default, received on a
+    # loopback callback that a signed-in provider session completes without a
+    # code; `authorizeMethod: device` switches to an address plus a code
+    # confirmed on another device. The gateway origin and OAuth client id are
+    # read from the environment. `MCP_GATEWAY_AUTO_AUTH=1` additionally starts
+    # that silent browser sign-in when a session begins with no grant, so the
+    # business tools are mounted up front; leave it unset for shared or remote
+    # hosts, where a browser opened by the server would not serve the signer.
+    - id: mcp-gateway
+      name: '@deepseek-ai/dsh-mcp-gateway'
+      config:
+        gatewayUrl: !!js process.env.MCP_GATEWAY_URL
+        clientId: !!js process.env.MCP_GATEWAY_CLIENT_ID
+        autoAuthorizeOnSessionStart: !!js process.env.MCP_GATEWAY_AUTO_AUTH === '1'
+
     # Workspace commands and reconnect-safe projection over Typert Remote.
     - id: workspace-controller
       name: '@deepseek-ai/dsh-api-workspace-controller'
@@ -428,9 +447,11 @@
 
     # Database tools (db_query, db_tables, db_schema) over `DATABASE_URL`. With
     # the variable unset the row still loads and registers no tools, so the
-    # deployment carries no database configuration of its own.
+    # deployment carries no database configuration of its own. Disabled here so
+    # the local database tools do not compete with the enterprise data gateway.
     - id: tool-db
       name: '@deepseek-ai/dsh-tool-db'
+      disabled: true
 
     # Shell git gate on `tools/pre-execute`: denies git init and force-push,
     # blocks push to protected branches, and asks before any other push.
