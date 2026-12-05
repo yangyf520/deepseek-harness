@@ -697,6 +697,11 @@ export function DirectoryBrowser({ open, listDirectory, createDirectory, onOpen,
     : readDraft(crumbSource, pathDraft, scanned.current).tail
   const crumbs = crumbSource === null ? [] : displayCrumbs(crumbSource, t('browser.home'))
   const crumbTail = crumbs.at(-1)?.path
+  // A fenced backend anchors home at the fence root, so the single crumb there
+  // names the level already listed while the hidden editor leaves the bar no
+  // destination: it would restate the location without navigating anywhere.
+  // An open draft keeps the bar regardless: its input lives here.
+  const showCrumbBar = pathDraft !== null || parent?.pathReadOnly !== true || crumbs.length > 1
   useEffect(() => {
     const trail = crumbTrailRef.current
     if (trail !== null) trail.scrollLeft = trail.scrollWidth
@@ -817,7 +822,7 @@ export function DirectoryBrowser({ open, listDirectory, createDirectory, onOpen,
       >
         <div className={css.header}>
           <h2 className={css.title}>{t('browser.title')}</h2>
-          <div className={css.crumbBar}>
+          <div className={css.crumbBar} hidden={!showCrumbBar}>
             {pathDraft === null
               ? (
                 <>

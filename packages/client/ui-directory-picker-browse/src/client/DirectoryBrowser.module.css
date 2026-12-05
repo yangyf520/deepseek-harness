@@ -60,6 +60,12 @@
   border-radius: var(--dsw-radius-sm);
 }
 
+/* A fenced root offers one crumb and no editor, so the bar has nowhere to go:
+ * withdraw it instead of leaving a lone label under the title. */
+.crumbBar[hidden] {
+  display: none;
+}
+
 /* Lit by the affordance the row belongs to, never by a crumb: a crumb's hover
  * offers navigation, not path entry. Editing keeps the outline standing. */
 .crumbBar:has(.crumbEditZone:focus-visible),

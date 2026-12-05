@@ -132,6 +132,19 @@ describe('DirectoryBrowser', () => {
     expect(screen.queryByRole('button', { name: '/' })).toBeNull()
   })
 
+  it('withholds the crumb bar at a fenced root, where the lone crumb names the listed level', async () => {
+    // A tenant picker's backend anchors home at its fence root and reports
+    // `pathReadOnly`: one crumb, no editor, so the bar would only restate the
+    // location. Entering a level brings navigation back.
+    mount({ listDirectory: vi.fn(async (path?: string) => ({ ...listingFor(path), pathReadOnly: true })) })
+    await waitFor(() => { expect(screen.getByRole('listitem')).toBeTruthy() })
+    expect(screen.queryByRole('navigation')).toBeNull()
+    fireEvent.click(rowButton(screen.getByRole('listitem')))
+    await waitFor(() => { expect(columns()).toHaveLength(2) })
+    const trail = screen.getByRole('navigation')
+    expect(within(trail).getAllByRole('button').map(button => button.textContent)).toEqual(['browser.home', 'Documents'])
+  })
+
   it('shows hidden entries when the toggle is on and hides them again on close', async () => {
     const b = mount()
     await waitFor(() => { expect(screen.getByRole('listitem')).toBeTruthy() })
