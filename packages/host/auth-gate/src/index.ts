@@ -876,7 +876,10 @@ export function apply(ctx: Context, config: Config): void {
   // reach into this plugin's cookie format or allowlist themselves.
   new AuthIdentity(ctx)
 
-  ctx.inject(['webServer', 'connection'], (sctx) => {
+  // `admit` reads Connection's authentication provider from the calling scope:
+  // the gate inspects the entry URL ahead of the index response, so this scope
+  // must inject that service or the inspection throws where it should answer 401.
+  ctx.inject(['webServer', 'connection', 'connection.authentication'], (sctx) => {
     // The authenticated entry URLs (launch-token carrying) that the Host's auth
     // provider advertises on the WebServer seam, replacing the old Connection
     // helper.
