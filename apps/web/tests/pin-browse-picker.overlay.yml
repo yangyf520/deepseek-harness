@@ -3,11 +3,17 @@
 # the native OS chooser on a loopback bind with a local display — an
 # interaction a Playwright page cannot drive, so the resolved backend would
 # otherwise decide whether the smoke passes. The disable+insert pair mirrors
-# apps/web/tests/scaffold.ts.
+# apps/web/tests/scaffold.ts. The stock backend stands in only when the
+# deployment is single-user: `auth-tenant` supplies the browse backend otherwise,
+# and a stock one beside it would list the host home and let the picker edit any
+# path. The client surface stays row-for-row with the scaffold because the
+# profile's own row answers to the same id, so a `disabled` here would withdraw
+# it from multi-tenant runs too.
 - id: directory-picker
   disabled: true
 - insert:
     - id: directory-picker-browse
       name: '@deepseek-ai/dsh-host-directory-picker-browse'
+      disabled: !!js process.env.DSH_MULTI_TENANT !== 'false'
     - id: ui-directory-picker-browse
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'

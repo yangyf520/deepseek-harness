@@ -1781,10 +1781,13 @@ export class TenantFileSystem extends SandboxedFileSystem {
  * list it builds itself.
  *
  * A refusal is the engine's own not-found, so it never reports whether the
- * Session exists. The scope answers from the request context, so a Host that
- * mounts no scope keeps the unfiltered provider behavior.
+ * Session exists. The scope answers from the request context, and this engine
+ * injects it, so it only runs where the isolation plugin provides one.
  */
 class TenantSessionQueryEngine extends SqliteSessionQueryEngine {
+  /** The fence reads answer from `tenantScope`, so this scope has to inject it. */
+  static override inject = ['sessions', 'sessionProjections', 'tenantScope']
+
   /**
    * List the Session corpus visible to the caller.
    * @param signal - cancellation for the persistence listing.

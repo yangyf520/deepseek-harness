@@ -134,7 +134,10 @@ interface GatewayReport {
  * @returns the tenant id, or `undefined` when neither source names one.
  */
 function tenantOf(ctx: Context, agent?: Agent): string | undefined {
-  const scope = ctx.tenantScope
+  // The isolation plugin provides this seam on a multi-tenant Host and nothing
+  // provides it on a single-user one, so the read is optional rather than an
+  // injection this plugin would then require of every deployment.
+  const scope = ctx.get('tenantScope')
   const current = scope?.tenantId()
   if (current !== undefined) return current
   const cwd = agent?.session.header.cwd

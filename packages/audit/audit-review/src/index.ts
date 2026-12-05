@@ -360,7 +360,10 @@ After \`audit_write\` succeeds, reply with ONE sentence summarizing the result. 
     if (!round.state.findings.some(f => f.id === request.findingId)) {
       return Promise.resolve({ ok: false, error: { code: 'finding-not-found', message: `round ${request.round} has no finding '${request.findingId}'` } })
     }
-    const user = this.ctx.tenantScope?.currentUser()
+    // The isolation plugin provides this seam on a multi-tenant Host and nothing
+    // provides it on a single-user one, so the read is optional rather than an
+    // injection this plugin would then require of every deployment.
+    const user = this.ctx.get('tenantScope')?.currentUser()
     round.session.append('audit/decide', {
       round: request.round,
       findingId: request.findingId,
