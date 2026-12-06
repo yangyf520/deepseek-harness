@@ -1154,11 +1154,6 @@ async function* iterateWithin(context: TenantContext, source: AsyncIterable<unkn
   }
 }
 
-/* ── MCP tool namespace ─────────────────────────────────────────────────── */
-
-/** MCP tools register under the `mcp__<serverName>__<rawName>` namespace. */
-const MCP_TOOL_PREFIX = 'mcp__'
-
 /**
  * Tools whose child processes read files directly: the two shell tools, the
  * persistent-terminal entry points that launch or drive one, and the PTC program
@@ -1190,17 +1185,26 @@ const HOST_WIDE_NAMESPACES = new Set([
 ])
 
 /**
+ * Read-only endpoints within {@link HOST_WIDE_NAMESPACES} that a member may call. Browsing which
+ * bundles the Host runs carries no tenant content, and the bundle page is where a connector account
+ * offers its Connect button: the enterprise data gateway authorizes each member's own grant there,
+ * so refusing the read turns the shared gateway into an administrator-only connector. Every writing
+ * endpoint in the same namespaces — install, enable, remove, update, registry changes — stays refused.
+ */
+const HOST_WIDE_READ_ENDPOINTS = new Set([
+  'pluginInventory/list',
+  'pluginManager/listBundles',
+  'pluginManager/listPlugins',
+  'pluginManager/readBundleDetail',
+])
+
+/**
  * Tools that change the Host every tenant runs on instead of one tenant's space.
  * Installing a bundle runs its code in the Host process and in each tenant's
  * sessions, and its per-call approval is granted by the calling member's own
  * browser, so a member could give themselves the whole Host.
  */
 const HOST_WIDE_TOOLS = new Set(['plugin_manager'])
-
-/** Extract the MCP server name from a namespaced tool name. */
-function mcpServerOf(toolName: string): string {
-  return toolName.slice(MCP_TOOL_PREFIX.length).split('__')[0] ?? ''
-}
 
 /**
  * Argument keys naming a path a tool reaches outside `ctx.fs`: `grep` and `glob`
@@ -1915,12 +1919,10 @@ function notFound(sessionId: SessionId): SessionQueryError {
 
 export const name = 'auth-tenant'
 
-/** Plugin config: the tenant filesystem, the narrowed Session index, the MCP allowlist, and the browse picker. */
+/** Plugin config: the tenant filesystem, the narrowed Session index, and the browse picker. */
 export interface Config {
   /** Values the tenant-narrowed `sessionQuery` row would receive on its own. */
   sessionQuery: SessionQueryConfig
-  /** MCP server names a non-admin tenant may invoke; empty denies every MCP tool. */
-  memberMcpServers: string[]
   /** Values the `ctx.fs` provider would receive on its own (path resolution defaults). */
   fs: FsSandboxConfig
   /** Values the tenant browse picker would receive on its own (listing bound). */
@@ -1929,7 +1931,6 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   sessionQuery: SqliteSessionQueryEngine.Config,
-  memberMcpServers: z.array(String).default([]),
   fs: SandboxedFileSystem.Config,
   directoryPicker: BrowseDirectoryPicker.Config,
 })
@@ -2030,7 +2031,7 @@ export function apply(ctx: Context, config: Config): void {
       const slash = call.endpoint.indexOf('/')
       const namespace = slash === -1 ? call.endpoint : call.endpoint.slice(0, slash)
       const subject = subjectOf(tenant)
-      if (HOST_WIDE_NAMESPACES.has(namespace) && !subject.admin) {
+      if (HOST_WIDE_NAMESPACES.has(namespace) && !HOST_WIDE_READ_ENDPOINTS.has(call.endpoint) && !subject.admin) {
         throw new RemoteError('gateway/bad-request', 'This action is restricted to administrators.', {})
       }
       if (call.endpoint === 'session/create') {
@@ -2214,9 +2215,9 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // File-plane reads are refused by TenantFileSystem (the `ctx.fs` provider).
-  // This listener guards what that fence cannot see: MCP server names, the shell
-  // tools whose processes read the disk themselves, and the path arguments of
-  // tools that search outside `ctx.fs`. A call with no request tenant is never
+  // This listener guards what that fence cannot see: the shell tools whose
+  // processes read the disk themselves and the path arguments of tools that
+  // search outside `ctx.fs`. A call with no request tenant is never
   // the single-user pass-through on this Host: it is policed at the spaces
   // {@link detachedSubject} attributes its Session cwd to. It mounts on the base
   // context so an unrelated service can never leave the guards unmounted.
@@ -2225,12 +2226,6 @@ export function apply(ctx: Context, config: Config): void {
     const cwd = exec.agent?.session.header.cwd
     const subject = tenant === undefined ? detachedSubject(cwd) : subjectOf(tenant)
     if (subject?.admin !== true) {
-      if (exec.name.startsWith(MCP_TOOL_PREFIX) && !config.memberMcpServers.includes(mcpServerOf(exec.name))) {
-        return {
-          kind: 'deny',
-          reason: 'External MCP tools are restricted to administrators for this account.',
-        }
-      }
       // The platform sandbox confines writes only, so a member's shell or program
       // process could read any path on the host, including another tenant's root.
       if (CHILD_PROCESS_TOOLS.has(exec.name)) {

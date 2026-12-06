@@ -345,7 +345,6 @@
         sessionQuery:
           path: ':memory:'
           openAt: never
-        memberMcpServers: !!js process.env.MEMBER_MCP_SERVERS?.split(',').map(s => s.trim()).filter(Boolean) ?? []
         # The replaced base row carried no filesystem config either, so both
         # defaults (`cwd`, `diffBasisMaxBytes`) stay in force.
         fs: {}
