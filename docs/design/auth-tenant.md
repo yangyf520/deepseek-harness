@@ -67,13 +67,12 @@ flowchart TB
 
 | 条件 | 决策 |
 |---|---|
-| 非 admin + `mcp__*` 且不在 `memberMcpServers` | deny |
 | 非 admin + bash / terminal / `run_code` | deny |
 | 非 admin + `plugin_manager` | deny |
 | 无 subject + `grep` / `glob` / `lsp` | deny |
 | 路径逃出 `workRoot` 或共享区搜到他人 `work/` | deny |
 
-`MEMBER_MCP_SERVERS` 环境变量 → `memberMcpServers`；空数组 = member 禁用全部 MCP 工具名。
+MCP 工具名不进入本判定：成员可调用哪些 `mcp__*` 由 [mcp-gateway](mcp-gateway.md) 按该用户的 OAuth grant 挂载决定。
 
 `systemPrompt` 注入租户路径与共享空间说明（`interpolate: false`）。
 
@@ -82,13 +81,12 @@ flowchart TB
 | 配置来源 | 配置键名 |
 |---|---|
 | 环境变量 | `DSH_MULTI_TENANT=false` 禁用本插件 |
-| 环境变量 | `MEMBER_MCP_SERVERS` |
 | `cordis.yml` | `sessionQuery`、`fs`、`directoryPicker` |
 
 ## 5. 设计不变量
 
 1. 跨租户 Session / Workspace **必须**经 `gateway/call` 与窄化 `sessionQuery`。
-2. member Shell / 未白名单 MCP 默认拒绝，不依赖写沙箱代替读隔离。
+2. member Shell 默认拒绝，不依赖写沙箱代替读隔离。
 3. 共享空间写权限由 `access` 统一裁定。
 4. 租户 peer 上的端点调用一律先过 `gateway/call`；事件投递按 Session 归属判定，不按事件名白名单。
 
@@ -97,7 +95,7 @@ flowchart TB
 | 变更场景 | 涉及模块 |
 |---|---|
 | 新 Host 级 Remote 命名空间 | `HOST_WIDE_NAMESPACES` |
-| member 可用 MCP | `memberMcpServers` + `mcp__<server>__` 命名 |
+| member 可用 MCP | 不属本插件：由 `mcp-gateway` 按用户 grant 挂载决定 |
 | 新工具整树读取 | `TREE_READ_TOOLS` + `escapingSearchRoot` |
 
 ## 7. 相关链接

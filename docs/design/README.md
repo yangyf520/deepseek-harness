@@ -18,8 +18,8 @@
 | 企业关切 | 验收场景 | 插件 id | 实现入口 | patch / 环境变量（摘录） |
 |---|---|---|---|---|
 | 公司账号登录、全站门控 | ENT-01、08 | `auth-gate` | [packages/host/auth-gate/src/index.ts](../../packages/host/auth-gate/src/index.ts) | `AUTH_CHANNELS` / `OAUTH_*`、`SUPER_ADMIN_USERS`、`DSH_IDENTITY_SECRET` |
-| 员工数据互不可见、工具围栏 | ENT-03、04、07 | `auth-tenant` | [packages/host/auth-tenant/src/index.ts](../../packages/host/auth-tenant/src/index.ts) | `DSH_MULTI_TENANT`（默认开）、`MEMBER_MCP_SERVERS` |
-| 口语问数（本月新客户、在招岗位等） | ENT-02 | `mcp-gateway` + `auth-tenant` | [packages/mcp/mcp-gateway/src/index.ts](../../packages/mcp/mcp-gateway/src/index.ts) | `MCP_GATEWAY_*`；`MEMBER_MCP_SERVERS`；话术见 agent-test Q1/Q2 |
+| 员工数据互不可见、工具围栏 | ENT-03、04、07 | `auth-tenant` | [packages/host/auth-tenant/src/index.ts](../../packages/host/auth-tenant/src/index.ts) | `DSH_MULTI_TENANT`（默认开） |
+| 口语问数（本月新客户、在招岗位等） | ENT-02 | `mcp-gateway` + `auth-tenant` | [packages/mcp/mcp-gateway/src/index.ts](../../packages/mcp/mcp-gateway/src/index.ts) | `MCP_GATEWAY_*`；话术见 agent-test Q1/Q2 |
 | 合同/制度审计与人工采纳 | ENT-05 | `document-tools`、`wiki-tools`、`audit-review`、`ui-audit-review` | [document-tools](../../packages/tools/document-tools/src/index.ts)、[wiki-tools](../../packages/tools/wiki-tools/src/index.ts)、[audit-review](../../packages/audit/audit-review/src/index.ts) | patch 启用上述行；准则目录 `.wiki/` |
 | 研发推送与 git 安全 | ENT-06 | `git-guard` + `auth-tenant`（Shell） | [packages/guard/git-guard/src/index.ts](../../packages/guard/git-guard/src/index.ts) | `protectedBranches`（包配置）；成员 Shell 见 auth-tenant `tools/pre-execute` |
 | 可选 SQL 直连（与企业网关二选一） | — | `tool-db` | 见 [tool-db.md](tool-db.md) | patch **默认 disabled** |
