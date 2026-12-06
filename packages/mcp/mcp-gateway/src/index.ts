@@ -2,16 +2,17 @@
  * Mounts one MCP client per gateway virtual server inside each session's agent scope,
  * using the calling tenant's own gateway grant.
  *
- * This module only wires the seams together and keeps the per-session tenant index:
- * sign-in runs through `ctx.authorization`, the bearer's renewal through
- * {@link TenantGrant}, and the clients through {@link SessionMount}. A grant change —
- * a first sign-in, a renewal, or a rejection the gateway forced — lands in
+ * Sign-in runs through `ctx.authorization`, the bearer's renewal through
+ * {@link TenantGrant}, the connector account through {@link GatewayAccountSource},
+ * and the clients through {@link SessionMount}. A grant change lands in
  * `ctx.credentials`, so a single `credentials/record-updated` listener reconciles every
- * live session of that tenant instead of each path mounting on its own.
+ * live session of that tenant.
  * @module
  */
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AuthorizationSession } from '@deepseek-ai/dsh-authorization'
 import { AuthorizationDeclinedError } from '@deepseek-ai/dsh-authorization'
@@ -21,12 +22,18 @@ import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-host-auth-tenant'
+import type {} from '@deepseek-ai/dsh-client-ui-connector-account'
+import type {
+  ConnectorAccountButton, ConnectorAccountCopy, ConnectorAccountDisplay, ConnectorAccountSource, ConnectorAccountView,
+  ConnectorOperationId, ConnectorOperationResult,
+} from '@deepseek-ai/dsh-client-ui-connector-account/types'
+import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
-  browserAuthorize, deviceAuthorize, endpoints, grantKey, pkce, pollDevice, requestSignal, GRANT_SCOPE,
+  browserAuthorize, deviceAuthorize, endpoints, grantKey, pkce, pollDevice, readToken, renew,
+  renewalDelayMs, requestSignal, stale, writeToken, GRANT_SCOPE,
 } from './auth.ts'
 import type { TokenSet } from './auth.ts'
-import { TenantGrant } from './grant.ts'
 import { describeStatus, GrantRejected, SessionMount } from './mount.ts'
 import type { MountOptions } from './mount.ts'
 
@@ -94,8 +101,317 @@ export const Config = z.object({
 /** Plugin name. */
 export const name = 'mcp-gateway'
 
-/** Services this plugin reads. */
+/** The connector-account key, so a surface can render this account by name. */
+const GATEWAY_ACCOUNT_KEY = 'mcp:enterprise-gateway'
+
+/** Services this plugin reads; `connectorAccounts` is optional, so the account is shown only where the registry runs. */
 export const inject = ['tools', 'credentials', 'authorization']
+
+// ─── TenantGrant (per-tenant bearer renewal) ───────────────────────────────────
+
+const MIN_RENEWAL_DELAY_MS = 5_000
+
+/** Per-tenant gateway grant: read, renew, persist, and schedule proactive renewal. */
+class TenantGrant {
+  private readonly renewing = new Map<string, Promise<TokenSet | undefined>>()
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly options: { gatewayUrl: string; clientId: string; requestTimeoutMs: number; renewalSkewMs: number },
+  ) {}
+
+  async read(tenantId: string): Promise<TokenSet | undefined> {
+    try {
+      return await readToken(this.ctx, tenantId)
+    } catch (error) {
+      this.ctx.logger.warn(`mcp-gateway: reading the grant for ${tenantId} failed: ${String(error)}`)
+      return undefined
+    }
+  }
+
+  async acquire(tenantId: string): Promise<TokenSet | undefined> {
+    const stored = await this.read(tenantId)
+    if (stored === undefined) return undefined
+    if (!stale(stored, this.options.renewalSkewMs)) {
+      this.arm(tenantId, stored)
+      return stored
+    }
+    const renewed = await this.renew(tenantId, stored)
+    this.arm(tenantId, renewed ?? stored)
+    return renewed
+  }
+
+  async commit(tenantId: string, tokens: TokenSet): Promise<void> {
+    await writeToken(this.ctx, tenantId, tokens)
+  }
+
+  async drop(tenantId: string): Promise<void> {
+    this.clear(tenantId)
+    try {
+      await this.ctx.credentials.deleteRecord(grantKey(tenantId))
+    } catch (error) {
+      this.ctx.logger.warn(`mcp-gateway: dropping the grant for ${tenantId} failed: ${String(error)}`)
+    }
+  }
+
+  clear(tenantId: string): void {
+    const timer = this.timers.get(tenantId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    this.timers.delete(tenantId)
+  }
+
+  clearAll(): void {
+    for (const tenantId of [...this.timers.keys()]) this.clear(tenantId)
+  }
+
+  private renew(tenantId: string, tokens: TokenSet): Promise<TokenSet | undefined> {
+    const running = this.renewing.get(tenantId)
+    if (running !== undefined) return running
+    const attempt = (async (): Promise<TokenSet | undefined> => {
+      if (tokens.refreshToken === undefined) return undefined
+      try {
+        const signal = requestSignal(this.options.requestTimeoutMs)
+        const servers = await endpoints(this.options.gatewayUrl, signal)
+        const renewed = await renew(servers, {
+          clientId: this.options.clientId,
+          refreshToken: tokens.refreshToken,
+          signal,
+        })
+        await this.commit(tenantId, renewed)
+        return renewed
+      } catch (error) {
+        this.ctx.logger.warn(`mcp-gateway: renewing the grant for ${tenantId} failed: ${String(error)}`)
+        return undefined
+      } finally {
+        this.renewing.delete(tenantId)
+      }
+    })()
+    this.renewing.set(tenantId, attempt)
+    return attempt
+  }
+
+  private arm(tenantId: string, tokens: TokenSet): void {
+    this.clear(tenantId)
+    const delay = renewalDelayMs(tokens, this.options.renewalSkewMs)
+    if (delay === undefined) return
+    const timer = setTimeout(() => {
+      this.timers.delete(tenantId)
+      void this.acquire(tenantId)
+    }, Math.max(delay, MIN_RENEWAL_DELAY_MS))
+    timer.unref()
+    this.timers.set(tenantId, timer)
+  }
+}
+
+// ─── GatewayAccountSource (connector account for UI surfaces) ──────────────────
+
+function operationId(id: string): ConnectorOperationId {
+  return brandString<ConnectorOperationId>(id)
+}
+
+type GatewayAccountKind = 'connect' | 'sign-out'
+type GatewayGrantState = 'unknown' | 'held' | 'absent'
+
+interface GatewayAccount {
+  readonly grant: GatewayGrantState
+  readonly servers: readonly string[]
+  readonly authorization?: {
+    readonly phase: 'waiting-browser' | 'exchanging'
+    readonly url?: string
+    readonly code?: string
+  }
+}
+
+type GatewayAccountView = ConnectorAccountView<GatewayAccount | undefined, GatewayAccountKind, string>
+
+/** The gateway state an account reads, and the actions it runs. */
+interface GatewayAccountHooks {
+  tenantId(): string | undefined
+  grantState(tenantId: string): GatewayGrantState
+  checkGrant(tenantId: string): Promise<void>
+  attempt(tenantId: string): GatewayAccount['authorization']
+  states(tenantId: string): string[]
+  authorize(tenantId: string): void
+  cancel(tenantId: string): void | Promise<void>
+  signOut(tenantId: string): void | Promise<void>
+}
+
+class GatewayAccountSource implements ConnectorAccountSource<GatewayAccountView> {
+  private readonly listeners = new Set<() => void>()
+  private readonly running = new Map<string, ConnectorOperationId>()
+  private readonly finished = new Map<string, ConnectorOperationResult<GatewayAccountKind>>()
+  private readonly checking = new Set<string>()
+
+  constructor(private readonly hooks: GatewayAccountHooks, private readonly warn: (message: string) => void) {}
+
+  snapshot(): GatewayAccountView {
+    const tenantId = this.hooks.tenantId()
+    if (tenantId === undefined) return { account: undefined }
+    const authorization = this.hooks.attempt(tenantId)
+    const account: GatewayAccount = {
+      grant: this.hooks.grantState(tenantId),
+      servers: this.hooks.states(tenantId),
+      ...authorization === undefined ? {} : { authorization },
+    }
+    const id = this.running.get(tenantId)
+    if (id !== undefined) {
+      const running = authorization ?? { phase: 'exchanging' as const }
+      const link = running.url === undefined ? {} : { authorizationUrl: running.url }
+      return { account, operation: { id, kind: 'connect', phase: running.phase, cancellable: true, ...link } }
+    }
+    const result = this.finished.get(tenantId)
+    return { account, ...result === undefined ? {} : { result } }
+  }
+
+  observe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  refresh(): void {
+    const tenantId = this.hooks.tenantId()
+    if (tenantId === undefined || this.checking.has(tenantId)) return
+    this.checking.add(tenantId)
+    void this.hooks.checkGrant(tenantId)
+      .catch((error: unknown) => { this.warn(`checking the gateway grant for ${tenantId} failed: ${String(error)}`) })
+      .finally(() => { this.checking.delete(tenantId) })
+  }
+
+  async start(kind: GatewayAccountKind): Promise<ConnectorOperationId> {
+    const tenantId = this.hooks.tenantId()
+    if (tenantId === undefined) {
+      throw new Error('connectorAccounts: the gateway account was reached without a signed-in tenant')
+    }
+    if (kind === 'sign-out') {
+      await this.hooks.signOut(tenantId)
+      return this.finish(tenantId, kind, 'succeeded')
+    }
+    const existing = this.running.get(tenantId)
+    if (existing !== undefined) return existing
+    const id = operationId(randomUUID())
+    this.finished.delete(tenantId)
+    this.running.set(tenantId, id)
+    this.hooks.authorize(tenantId)
+    this.notify()
+    return id
+  }
+
+  async cancel(id: ConnectorOperationId): Promise<void> {
+    const tenantId = [...this.running].find(([, running]) => running === id)?.[0]
+    if (tenantId === undefined) return
+    await this.hooks.cancel(tenantId)
+    this.finish(tenantId, 'connect', 'cancelled')
+  }
+
+  settle(tenantId: string, outcome: 'succeeded' | 'failed' | 'cancelled'): void {
+    if (!this.running.has(tenantId)) return
+    this.finish(tenantId, 'connect', outcome)
+  }
+
+  notify(): void {
+    for (const listener of this.listeners) listener()
+  }
+
+  private finish(tenantId: string, kind: GatewayAccountKind, outcome: ConnectorOperationResult<GatewayAccountKind>['outcome']): ConnectorOperationId {
+    const id = this.running.get(tenantId) ?? operationId(randomUUID())
+    this.running.delete(tenantId)
+    this.finished.set(tenantId, { id, kind, outcome })
+    this.notify()
+    return id
+  }
+}
+
+const CONNECT: Extract<ConnectorAccountDisplay['buttons'][number]['command'], { kind: 'start' }> = { kind: 'start', operation: 'connect' }
+const CANCEL: ConnectorAccountButton = { label: { en: 'Cancel', zh: '取消' }, command: { kind: 'cancel' }, variant: 'ghost' }
+
+function connecting(status: LocalizedText, detail: LocalizedText, buttons: readonly ConnectorAccountButton[]): ConnectorAccountDisplay {
+  return { phase: 'connecting', status, badge: { en: 'Connecting', zh: '连接中' }, detail, buttons, notes: [] }
+}
+
+function presentGatewayAccount(view: GatewayAccountView): ConnectorAccountDisplay {
+  const account = view.account
+  if (account === undefined) {
+    return { phase: 'checking', status: { en: 'Checking connection', zh: '正在检查连接' }, buttons: [], notes: [] }
+  }
+  const { authorization } = account
+  if (authorization?.phase === 'waiting-browser') {
+    return connecting(
+      { en: 'Waiting for you to confirm in the browser', zh: '等待你在浏览器中确认' },
+      { en: 'Finish sign-in in the browser, then return here. The business tools appear on their own.', zh: '在浏览器中完成登录，然后回到这里，业务工具会自动挂载。' },
+      [{ label: { en: 'Open authorization page', zh: '打开授权页面' }, command: { kind: 'open' }, variant: 'primary' }, CANCEL],
+    )
+  }
+  if (authorization !== undefined) {
+    return connecting(
+      { en: 'Connecting', zh: '正在连接' },
+      { en: 'Signing in to the enterprise data gateway.', zh: '正在登录企业数据网关。' },
+      [CANCEL],
+    )
+  }
+  const notes = account.servers.map(pathState => ({ text: { en: pathState, zh: pathState } }))
+  if (account.grant === 'held') {
+    const signOut: LocalizedText = { en: 'Sign out', zh: '退出登录' }
+    return {
+      phase: 'connected',
+      status: { en: 'Connected', zh: '已连接' },
+      badge: { en: 'Connected', zh: '已连接' },
+      detail: { en: 'Business data tools are available to every session of this account.', zh: '该账号的每个会话都可以使用业务数据工具。' },
+      buttons: [
+        { label: { en: 'Authorize again', zh: '重新授权' }, command: CONNECT },
+        {
+          label: signOut, command: { kind: 'start', operation: 'sign-out' },
+          confirm: {
+            title: { en: 'Sign out of the enterprise data gateway', zh: '退出企业数据网关' },
+            body: {
+              en: 'The saved grant is removed from this device and the business tools are unmounted until you sign in again.',
+              zh: '将清除本设备保存的授权，业务工具在重新登录前不再可用。',
+            },
+            label: signOut,
+          },
+        },
+      ],
+      notes,
+    }
+  }
+  if (account.grant === 'unknown') {
+    return { phase: 'checking', status: { en: 'Checking connection', zh: '正在检查连接' }, buttons: [], notes }
+  }
+  const detail: LocalizedText = {
+    en: 'Sign in once to reach the enterprise business systems from any session.',
+    zh: '登录一次，即可在任意会话中访问企业业务系统。',
+  }
+  return {
+    phase: 'disconnected',
+    status: { en: 'Not connected', zh: '未连接' },
+    badge: { en: 'Not connected', zh: '未连接' },
+    detail,
+    buttons: [{ label: { en: 'Connect the gateway', zh: '连接企业数据网关' }, command: CONNECT, variant: 'primary' }],
+    connect: CONNECT,
+    notes,
+  }
+}
+
+function gatewayAccountCopy(): ConnectorAccountCopy {
+  return {
+    title: { en: 'Enterprise data gateway', zh: '企业数据网关' },
+    hint: {
+      en: 'Sign-in completes in a browser on the computer running DSH, and one grant serves every session of this account.',
+      zh: '登录在运行 DSH 的这台电脑的浏览器中完成，一次授权对该账号的所有会话生效。',
+    },
+    activation: {
+      title: { en: 'Connect the enterprise data gateway', zh: '连接企业数据网关' },
+      body: {
+        en: 'The gateway plugin is on. Sign in to reach the enterprise business systems from a conversation.',
+        zh: '企业数据网关插件已开启。登录后即可在对话中使用业务系统。',
+      },
+      connect: { en: 'Connect the gateway', zh: '连接企业数据网关' },
+    },
+  }
+}
+
+// ─── Plugin wiring ──────────────────────────────────────────────────────────────
 
 /** How one in-flight authorization attempt first becomes visible to the caller. */
 type Revealed =
@@ -191,6 +507,39 @@ export function apply(ctx: Context, config: Config): void {
   const authorizing = new Map<string, Authorizing>()
   /** Serialized reconcile per tenant, so two grant changes never mount over each other. */
   const reconciling = new Map<string, Promise<TokenSet | undefined>>()
+  /** The sign-in each tenant's running attempt published, for the account surfaces. */
+  const attempts = new Map<string, NonNullable<GatewayAccount['authorization']>>()
+  /** Whether each tenant holds a stored grant, as far as this process has read it. */
+  const grantStates = new Map<string, 'held' | 'absent'>()
+
+  /** Publish a gateway change to the account surfaces. */
+  const notifyAccount = (): void => { account.notify() }
+
+  // Each entry point resolves the tenant of the request that reached the account surface, so one
+  // registered account serves every signed-in user their own grant.
+  const account = new GatewayAccountSource({
+    tenantId: () => tenantOf(ctx),
+    grantState: (tenantId) => {
+      if (attempts.has(tenantId)) return 'unknown'
+      if (serverStatesOf(tenantId).length > 0) return 'held'
+      return grantStates.get(tenantId) ?? 'unknown'
+    },
+    checkGrant: async (tenantId) => {
+      const tokens = await grant.read(tenantId)
+      grantStates.set(tenantId, tokens === undefined ? 'absent' : 'held')
+      notifyAccount()
+    },
+    attempt: tenantId => attempts.get(tenantId),
+    states: tenantId => serverStatesOf(tenantId),
+    authorize: (tenantId) => { beginAuthorize(tenantId) },
+    cancel: (tenantId) => { ctx.authorization.cancel(grantKey(tenantId)) },
+    signOut: async (tenantId) => {
+      await grant.drop(tenantId)
+      grantStates.set(tenantId, 'absent')
+      attempts.delete(tenantId)
+      notifyAccount()
+    },
+  }, (message) => { ctx.logger.warn(message) })
 
   const agentsOf = (tenantId: string): Set<Agent> => {
     const agents = byTenant.get(tenantId)
@@ -245,7 +594,10 @@ export function apply(ctx: Context, config: Config): void {
   const reconcileNow = async (tenantId: string, signal?: AbortSignal): Promise<TokenSet | undefined> => {
     const tokens = await grant.acquire(tenantId)
     if (tokens === undefined) {
-      if (await grant.read(tenantId) === undefined) {
+      const stored = await grant.read(tenantId)
+      grantStates.set(tenantId, stored === undefined ? 'absent' : 'held')
+      notifyAccount()
+      if (stored === undefined) {
         for (const agent of [...agentsOf(tenantId)]) {
           await mount.release(agent)
           mountErrors.delete(agent)
@@ -253,6 +605,8 @@ export function apply(ctx: Context, config: Config): void {
       }
       return undefined
     }
+    grantStates.set(tenantId, 'held')
+    notifyAccount()
     for (const agent of [...agentsOf(tenantId)]) {
       try {
         await mount.mount(agent, tenantId, tokens, signal)
@@ -385,6 +739,20 @@ export function apply(ctx: Context, config: Config): void {
     }
     const holder: Authorizing = { revealed: revealed.promise, completion }
     authorizing.set(tenantId, holder)
+    // Mirror the attempt onto the account surfaces: the address becomes the operation's
+    // authorization page, and the settled outcome ends the connecting state.
+    void holder.revealed.then((first) => {
+      attempts.set(tenantId, first.kind === 'notice'
+        ? { phase: 'waiting-browser', url: first.url, ...first.code === undefined ? {} : { code: first.code } }
+        : { phase: 'exchanging' })
+      notifyAccount()
+    })
+    void holder.completion.then(async () => {
+      attempts.delete(tenantId)
+      const held = await grant.read(tenantId)
+      grantStates.set(tenantId, held === undefined ? 'absent' : 'held')
+      account.settle(tenantId, held === undefined ? 'failed' : 'succeeded')
+    })
     void ctx.authorization.begin({ key: grantKey(tenantId), method: config.authorizeMethod, interaction }).then(
       (outcome) => {
         if (!revealedDone) revealed.resolve({ kind: 'settled', status: outcome.status })
@@ -398,6 +766,20 @@ export function apply(ctx: Context, config: Config): void {
     })
     return holder
   }
+
+  ctx.inject(['connectorAccounts'], (scope) => {
+    scope.effect(() => scope.connectorAccounts.register({
+      key: GATEWAY_ACCOUNT_KEY,
+      packageName: '@deepseek-ai/dsh-mcp-gateway',
+      source: account,
+      operations: [
+        { kind: 'connect', notice: { en: 'Signed in to the enterprise data gateway.', zh: '已连接企业数据网关。' } },
+        { kind: 'sign-out', notice: { en: 'Signed out of the enterprise data gateway.', zh: '已退出企业数据网关。' } },
+      ],
+      copy: gatewayAccountCopy(),
+      present: presentGatewayAccount,
+    }), 'mcp-gateway: connector account')
+  })
 
   const connectTool = defineTool({
     name: 'mcp_gateway_connect',
@@ -479,7 +861,11 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on('credentials/record-updated', (key: CredentialKey) => {
     if (credentialKeyScope(key) !== GRANT_SCOPE) return
-    for (const tenantId of byTenant.keys()) if (grantKey(tenantId) === key) void reconcile(tenantId)
+    for (const tenantId of byTenant.keys()) if (grantKey(tenantId) === key) {
+      // The stored record changed, so the account surfaces reread it and lose a cached answer.
+      grantStates.delete(tenantId)
+      void reconcile(tenantId)
+    }
   })
 
   ctx.on('agent/created', async ({ agent, signal }) => {

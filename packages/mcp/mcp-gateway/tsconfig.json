@@ -33,6 +33,15 @@
       "path": "../mcp-client"
     },
     {
+      "path": "../../util/brand"
+    },
+    {
+      "path": "../../util/package-manifest"
+    },
+    {
+      "path": "../../client/ui-connector-account/tsconfig.host.json"
+    },
+    {
       "path": "../../host/auth-tenant"
     }
   ]
