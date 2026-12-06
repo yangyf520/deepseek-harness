@@ -108,7 +108,13 @@ export function createDocumentConvertTool(ctx: Context, config: Config): ToolDef
       const htmlPath = `work/${base}.html`
       const textPath = `work/${base}.txt`
       const docxPath = `work/${base}.docx`
-      const command = `python3 -c ${shellWord(convertScript)} -- ${shellWord(src.displayPath)} ${shellWord(htmlPath)} ${shellWord(textPath)} && cp ${shellWord(src.displayPath)} ${shellWord(docxPath)}`
+      // A document already stored at the workspace copy needs no copy, and `cp`
+      // rejects a file copied onto itself.
+      const copyTarget = await ctx.fs.resolve(docxPath, { cwd, signal: exec.signal })
+      const copyStep = copyTarget.targetKey === src.targetKey
+        ? ''
+        : ` && cp ${shellWord(src.displayPath)} ${shellWord(docxPath)}`
+      const command = `python3 -c ${shellWord(convertScript)} -- ${shellWord(src.displayPath)} ${shellWord(htmlPath)} ${shellWord(textPath)}${copyStep}`
       const execution = await ctx.shell.execute(ctx.shell.resolve({
         command,
         workdir: cwd,
