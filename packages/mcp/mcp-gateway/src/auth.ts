@@ -189,8 +189,8 @@ export interface BrowserGrant {
 
 /**
  * Page shown in the tab that carried the sign-in, so the loopback callback is not left blank.
- * On success the tab closes itself through its own script; a browser that blocks a script closing a
- * tab it did not open leaves the page, whose text then tells the user to close it.
+ * Only a top-level tab closes itself: the same page renders inside the sidebar's Browser tab,
+ * where closing the window releases the frame's document and leaves it blank.
  * @param ok - whether a usable authorization code arrived.
  * @returns a self-contained HTML document.
  */
@@ -199,7 +199,7 @@ function callbackPage(ok: boolean): string {
   const body = ok
     ? 'This tab closes on its own. If it stays open, close it and return to the session.'
     : 'Return to the session and start the gateway sign-in again.'
-  const close = ok ? '<script>setTimeout(function () { window.close() }, 400)</script>' : ''
+  const close = ok ? '<script>if (window.top === window) setTimeout(function () { window.close() }, 400)</script>' : ''
   return '<!doctype html><html><head><meta charset="utf-8"><title>Enterprise data gateway</title></head>'
     + `<body style="font:16px system-ui;padding:3rem;text-align:center"><h2>${heading}</h2><p>${body}</p>${close}</body></html>`
 }

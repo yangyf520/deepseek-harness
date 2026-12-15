@@ -211,7 +211,17 @@
       config:
         gatewayUrl: !!js process.env.MCP_GATEWAY_URL
         clientId: !!js process.env.MCP_GATEWAY_CLIENT_ID
+        # The browser flow's loopback callback lands on the viewer's own machine, so it serves a
+        # signer working on the host machine and finishes the sign-in without a confirmation page.
+        # A remote/multi-user deployment switches this to `device`, whose code is confirmed on any
+        # screen instead.
+        authorizeMethod: browser
         autoAuthorizeOnSessionStart: !!js process.env.MCP_GATEWAY_AUTO_AUTH === '1'
+        # The Sidebar is where every sign-in page opens, including a business system's approval page:
+        # the user works inside the app and never has to find a separate browser window. A provider
+        # that refuses framing shows a blank frame there, and the browser tab's own "open in system
+        # browser" action covers that case, so nothing opens outside unless the user asks for it.
+        openExternalBrowser: false
 
     # Workspace commands and reconnect-safe projection over Typert Remote.
     - id: workspace-controller
@@ -467,10 +477,12 @@
     - id: ui-sidebar-documentpreview
       name: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview'
 
-    # Web profiles opt in; Desktop retains sandboxed HTTP(S) Browser tabs.
+    # Web keeps the Browser tab so a viewer can read the pending sign-in address
+    # and reach the provider page at the top level, where the provider is willing
+    # to render. DSH_WEB_BROWSER_TAB=0 opts a Web deployment out.
     - id: ui-sidebar-browser
       name: '@deepseek-ai/dsh-client-ui-sidebar-browser'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop' && process.env.DSH_WEB_BROWSER_TAB === '0'"
 
     - id: ui-sidebar-terminal
       name: '@deepseek-ai/dsh-client-ui-sidebar-terminal'
