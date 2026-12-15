@@ -5,7 +5,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { PluginsSubject } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
-import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import {
   ConnectorAccountActivationEntry, ConnectorAccountBadgeEntry, ConnectorAccountFactory, ConnectorAccountSectionEntry,
   ConnectorAccountToastEntry,
@@ -47,7 +47,7 @@ function face(change: Partial<ConnectorAccountsState> = {}, accounts: readonly C
     useConnectorAccounts: <R,>(selector: (value: ConnectorAccountsState) => R): R => selector(current),
     start: vi.fn<ConnectorAccountFace['start']>(async () => STARTED),
     cancel: vi.fn<ConnectorAccountFace['cancel']>(async () => ({ ok: true, value: undefined })),
-    account: KEY, resolveText, follow: vi.fn(), failed: vi.fn(), dismissNotice: vi.fn(), t,
+    account: KEY, resolveText, follow: vi.fn(), openPage: vi.fn(), failed: vi.fn(), dismissNotice: vi.fn(), t,
   }
 }
 
@@ -144,8 +144,6 @@ it('reports a start whose result is a failure or whose call rejected, without fo
 })
 
 it('cancels the operation in progress and opens its authorization page again on request', async () => {
-  const windowOpen = vi.spyOn(window, 'open').mockReturnValue(null)
-  onTestFinished(() => { windowOpen.mockRestore() })
   const display: ConnectorAccountDisplay = {
     phase: 'connecting', status: '等待浏览器', notes: [],
     buttons: [{ label: '打开授权页', command: { kind: 'open' } }, { label: '取消', command: { kind: 'cancel' }, variant: 'ghost' }],
@@ -153,7 +151,7 @@ it('cancels the operation in progress and opens its authorization page again on 
   const props = face({}, [entry(display, { operation: { id: OP, authorizationUrl: 'https://example.com/a' } })])
   render(<ConnectorAccountSectionEntry {...props} />)
   fireEvent.click(button('打开授权页'))
-  expect(windowOpen).toHaveBeenCalledWith('https://example.com/a', '_blank', 'noopener,noreferrer')
+  expect(props.openPage).toHaveBeenCalledWith('https://example.com/a')
   await click('取消')
   expect(props.cancel).toHaveBeenCalledWith(KEY, OP)
   expect(props.failed).not.toHaveBeenCalled()

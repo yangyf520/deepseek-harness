@@ -15,7 +15,7 @@ import {
   ConnectorAccountToastEntry,
 } from './components.tsx'
 import { de, en, es, fr, ja, NS, pt, ru, zh } from './locales.ts'
-import { BrowserAccounts } from './state.ts'
+import { BrowserAccounts, openAuthorizationPage } from './state.ts'
 import type { ConnectorAccountFace } from './types.ts'
 
 export type { ConnectorAccountKey } from './locales.ts'
@@ -55,6 +55,7 @@ export function apply(ctx: Context): void {
     cancel: (key, id) => remote.cancel(key, id),
     resolveText: text => ctx.locale.resolveText(text),
     follow: (key, id) => { browser.follow(key, id) },
+    openPage: (url, topLevelOnly) => { openAuthorizationPage(ctx, url, undefined, topLevelOnly) },
     failed: () => { browser.failed() },
     dismissNotice: () => { browser.dismissNotice() },
   }

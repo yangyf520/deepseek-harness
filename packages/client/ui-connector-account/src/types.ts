@@ -17,8 +17,18 @@ export interface ConnectorOperation<Kind extends string, Phase extends string> {
   readonly phase: Phase
   /** Whether the source cancels the operation in its current phase. */
   readonly cancellable: boolean
-  /** The page the user authorizes in, while the operation waits for one; only the browser that started it opens it. */
+  /** The page the user authorizes in, while the operation waits for one; only the browser that
+   * started it opens it, unless {@link autoOpen}. */
   readonly authorizationUrl?: string
+  /** Show the authorization page in every browser that views the account, not only the one that
+   * started it, for a sign-in the Host runs on its human's behalf. */
+  readonly autoOpen?: boolean
+  /**
+   * Whether the page resolves its caller from a session cookie of the provider's own origin, which a
+   * cross-site Sidebar frame cannot send. Such a page opens at the top level even when the Sidebar could
+   * host it, because framing it only reaches that provider's login and never the approval itself.
+   */
+  readonly topLevel?: boolean
 }
 
 /** The most recent finished operation, kept until another one starts. */
@@ -119,8 +129,15 @@ export interface ConnectorAccountEntry {
   readonly packageName?: string
   readonly copy: ConnectorAccountCopy
   readonly display: ConnectorAccountDisplay
-  /** The operation in progress, which a browser follows when it started it. */
-  readonly operation?: { readonly id: ConnectorOperationId; readonly authorizationUrl?: string }
+  /** The operation in progress: a browser follows it when it started it, and opens its page in
+   * every browser when the registrant announced it. */
+  readonly operation?: {
+    readonly id: ConnectorOperationId
+    readonly authorizationUrl?: string
+    readonly autoOpen?: boolean
+    /** The page needs the provider's own session cookie, so it opens at the top level rather than in a cross-site Sidebar frame. */
+    readonly topLevel?: boolean
+  }
   /** The most recent finished operation, with the registrant's text when it succeeded. */
   readonly result?: { readonly id: ConnectorOperationId; readonly notice?: LocalizedText }
 }

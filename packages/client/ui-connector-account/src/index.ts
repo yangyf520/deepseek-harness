@@ -41,6 +41,8 @@ function registeredOf<View extends AnyConnectorAccountView>(registration: Connec
         ...operation === undefined ? {} : {
           operation: {
             id: operation.id, ...operation.authorizationUrl === undefined ? {} : { authorizationUrl: operation.authorizationUrl },
+            ...operation.autoOpen === true ? { autoOpen: true } : {},
+            ...operation.topLevel === true ? { topLevel: true } : {},
           },
         },
         ...result === undefined ? {} : { result: { id: result.id, ...notice === undefined ? {} : { notice } } },

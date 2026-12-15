@@ -11,7 +11,6 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { ConnectorAccountButton, ConnectorAccountCommand, ConnectorAccountEntry, ConnectorAccountPhase } from '../types.ts'
 import css from './ConnectorAccount.module.css'
 import type { ConnectorAccountKey } from './locales.ts'
-import { openAuthorizationPage } from './state.ts'
 import type { ConnectorAccountFace, ConnectorAccountFactoryInput, ConnectorAccountsState, ConnectorBundleAccountFace } from './types.ts'
 
 type FaceProps = InjectFace<ConnectorAccountFace> & { t: Translate<ConnectorAccountKey> }
@@ -33,7 +32,7 @@ const BADGE_TONE: Record<ConnectorAccountPhase, TagTone> = {
  *   one account's command.
  */
 function useAccountCommand(
-  face: Pick<FaceProps, 'useConnectorAccounts' | 'start' | 'cancel' | 'follow' | 'failed'>,
+  face: Pick<FaceProps, 'useConnectorAccounts' | 'start' | 'cancel' | 'follow' | 'openPage' | 'failed'>,
 ): {
   readonly busy: boolean
   readonly linked: boolean
@@ -70,7 +69,7 @@ function useAccountCommand(
         return
       }
       case 'open':
-        openAuthorizationPage(entry.operation?.authorizationUrl)
+        face.openPage(entry.operation?.authorizationUrl, entry.operation?.topLevel === true)
         return
       /* v8 ignore next -- closed command union */
       default: assertNever(command)

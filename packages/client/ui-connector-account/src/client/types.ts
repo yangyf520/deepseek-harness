@@ -32,6 +32,8 @@ export interface ConnectorAccountFace {
   readonly resolveText: (text: LocalizedText) => string
   /** Remember an operation this browser started: its authorization page opens here, and its success is reported here. */
   readonly follow: (key: string, id: ConnectorOperationId) => void
+  /** Show an operation's authorization page in the right Sidebar's Browser tab, or a new top-level tab. */
+  readonly openPage: (url: string | undefined, topLevelOnly?: boolean) => void
   /** Report that a Remote call this browser made did not finish. */
   readonly failed: () => void
   readonly dismissNotice: () => void
