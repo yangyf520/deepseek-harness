@@ -50,27 +50,38 @@ export function BrowserBody(props: BrowserBodyProps): ReactNode {
   useEffect(() => tab.actions.bindCommands({ refresh: () => { reload(tab.id) } }), [tab.actions, tab.id, reload])
   const saved = useStore(state => state.byTab[tab.id])
   const initial = useRef(saved)
-  const initialUrl = useRef(tab.navigation.params?.url)
+  const navigation = tab.navigation.params?.url
+  const navigationUrl = useRef(navigation)
   const viewportId = useId()
   const [mountEpoch, setMountEpoch] = useState(0)
   const state = useBrowserState(tab.id)
   const frame = state?.frame ?? EMPTY_FRAME
   const restoreTarget = state === undefined ? currentBrowserTarget(initial.current) : state.restoreTarget
   const target = frame.target ?? restoreTarget
-  const [draft, setDraft] = useBrowserDraft(target?.url ?? initialUrl.current, state?.addressRevision ?? 0)
+  const [draft, setDraft] = useBrowserDraft(target?.url ?? navigationUrl.current, state?.addressRevision ?? 0)
 
   useLayoutEffect(() => {
     const hide = mount({
       tabId: tab.id, signal: tab.signal, viewportId, applicationOrigin: window.location.origin,
-      initial: initial.current, initialUrl: initialUrl.current,
+      initial: initial.current, initialUrl: navigationUrl.current,
       openTab: (url) => { tab.actions.openTab('browser', { params: { url }, revealIfOpened: false }) },
     })
     setMountEpoch(value => value + 1)
     return hide
   }, [mount, tab.id, tab.signal, tab.actions, viewportId, props.actions])
 
+  // Revealing an already mounted tab only rewrites its navigation params, so the new address has to
+  // be loaded in place; the initial capture above is a mount-time snapshot and never fires again.
+  useEffect(() => {
+    if (navigation === undefined || navigation === navigationUrl.current) return
+    navigationUrl.current = navigation
+    loadUrl(tab.id, navigation)
+  }, [navigation, loadUrl, tab.id])
+
   const unknown = frame.address === 'unknown'
-  const externalUrl = unknown ? undefined : target?.url
+  // An unreadable frame still carries the address this app last controlled, so the external escape
+  // stays available: a provider that refuses embedding renders blank here and needs a top-level tab.
+  const externalUrl = target?.url
   const sandboxed = frame.sandboxEnabled
   const failure = state?.addressFailure
   const error = frame.error

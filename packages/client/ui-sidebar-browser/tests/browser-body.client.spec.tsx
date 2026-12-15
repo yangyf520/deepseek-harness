@@ -43,6 +43,7 @@ function mountBrowser(navigation?: { readonly url?: string },
   if (options.initial !== undefined) store.actions.replace(TAB, options.initial)
   const lifetime = new AbortController()
   lifetimes.add(lifetime)
+  const navigationStore = createSnapshotStore(navigation?.url === undefined ? {} : { url: navigation.url })
   const injected = createBrowserControllers(store.actions, options.createPage ?? createIframePage, () => true)
   controllers.push(injected)
   const { keyedHooks, ...commands } = injected
@@ -54,7 +55,7 @@ function mountBrowser(navigation?: { readonly url?: string },
         sidebar: { expanded: true, fullscreen: false }, panel: { id: 'pane' as PaneId, isFloating: false },
         tab: {
           id: TAB, kind: 'browser', title: 'Browser', contentId: 'sidebar://browser/1', visible: true,
-          navigation: { address: 'sidebar://browser/1', params: navigation, revision: 0 },
+          navigation: { address: 'sidebar://browser/1', params: useSyncExternalStore(navigationStore.subscribe, navigationStore.getSnapshot), revision: 0 },
           signal: lifetime.signal,
           actions: tabActions, refreshShortcut: options.refreshShortcut,
         },
@@ -74,6 +75,7 @@ function mountBrowser(navigation?: { readonly url?: string },
   const renderBody = () => render(<BrowserBody {...props as BrowserBodyProps} />)
   return {
     view: renderBody(), remount: renderBody, store, lifetime, injected, tabActions,
+    navigate: (url: string) => { act(() => { navigationStore.set({ url }) }) },
   }
 }
 
@@ -206,10 +208,11 @@ describe('BrowserBody', () => {
     expect(mounted.view.getByText(zh['address.changed'])).toBeDefined()
     expect(mounted.view.getByRole('button', { name: zh.back })).toHaveProperty('disabled', true)
     expect(mounted.view.getByRole('button', { name: zh.forward })).toHaveProperty('disabled', true)
-    expect(mounted.view.getByRole('button', { name: zh.external })).toHaveProperty('disabled', true)
-    expect(mounted.view.getByRole('button', { name: zh.reload })).toHaveProperty('disabled', false)
+    // The frame moved somewhere unreadable; the escape still opens the address this app last controlled.
+    expect(mounted.view.getByRole('button', { name: zh.external })).toHaveProperty('disabled', false)
     fireEvent.click(mounted.view.getByRole('button', { name: zh.external }))
-    expect(open).not.toHaveBeenCalled()
+    expect(open).toHaveBeenCalledWith('https://example.com/two', '_blank', 'noopener,noreferrer')
+    expect(mounted.view.getByRole('button', { name: zh.reload })).toHaveProperty('disabled', false)
 
     fireEvent.click(mounted.view.getByRole('button', { name: zh.reload }))
     expect(mounted.store.getSnapshot().byTab[TAB]?.navigation).toEqual({ status: 'loading', revision: revision + 1 })
@@ -278,6 +281,20 @@ describe('BrowserBody', () => {
     await waitFor(() => { expect(remounted.container.querySelector('iframe')?.getAttribute('src')).toBe('https://latest.example/path') })
     expect(remounted.getByRole('textbox')).toHaveProperty('value', 'https://latest.example/path')
     expect(mounted.store.getSnapshot().byTab[TAB]?.entries.at(-1)?.url).toBe('https://latest.example/path')
+  })
+
+  it('loads a new address into an already mounted tab instead of keeping the restore notice', async () => {
+    const savedTarget = { kind: 'https' as const, url: 'https://saved.example/page', title: 'Saved title' }
+    const mounted = mountBrowser(undefined, { initial: browserAddressCheckpoint(savedTarget, 1) })
+    expect(mounted.view.getByText(savedTarget.url)).toBeDefined()
+
+    mounted.navigate('https://fresh.example/authorize')
+    await waitFor(() => { expect(mounted.view.container.querySelector('iframe')?.getAttribute('src')).toBe('https://fresh.example/authorize') })
+    expect(mounted.view.queryByText(savedTarget.url)).toBeNull()
+    expect(mounted.view.getByRole('textbox')).toHaveProperty('value', 'https://fresh.example/authorize')
+
+    mounted.navigate('https://fresh.example/authorize')
+    expect(mounted.store.getSnapshot().byTab[TAB]!.request!.revision).toBe(2)
   })
 
 })
