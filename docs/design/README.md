@@ -38,6 +38,8 @@
 | [tool-db](tool-db.md) | 设计 | 可选 SQL 工具（patch 默认禁用） |
 | [wiki-tools](wiki-tools.md) | 设计 | `.wiki` 准则读写 |
 | [document-tools](document-tools.md) | 设计 | docx 转换与分析 |
+| [im-reply](im-reply.md) | 设计 | 白名单私信代答、主人确认后以本人身份发出 |
+| [im-knowledge](im-knowledge.md) | 提案 | 个人技能、飞书知识取证、私信与机器人问答、云端租户隔离 |
 | [agent-test](agent-test.md) | **测试** | 企业场景 `ENT-*` + 技术用例 `EXT-*` |
 
 测试分层：L1 包内单测、L2 `pnpm test --filter`、L3 见上表（手工）。改设计不变量时同步更新对应用例预期。

@@ -1,0 +1,100 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/im-reply/README.md
+/:
+  en: 9f398a70d5d308ad
+  zh: 0088483348193806
+/deepseek-ai-dsh-im-reply:
+  en: 20d91bbc036b8ff9
+  zh: 1ba3f1739a6f4c43
+/deepseek-ai-dsh-im-reply/summary:
+  en: 458a34d7ad0e1f20
+  zh: c56a4547ce9bc6f0
+/deepseek-ai-dsh-im-reply/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 4ebceb2533647b32
+/deepseek-ai-dsh-im-reply/use-this-package:
+  en: ae00b13865892db2
+  zh: f7fbe7edbdc2a2a9
+/deepseek-ai-dsh-im-reply/use-this-package/when-to-choose-it:
+  en: d9e62bb20ac2e973
+  zh: 6e269e63ff1c2cb8
+/deepseek-ai-dsh-im-reply/use-this-package/minimal-configuration:
+  en: 9e2c01e2c223f2a2
+  zh: 2c90fd5e92c1e84f
+/deepseek-ai-dsh-im-reply/use-this-package/owner-commands:
+  en: 9b47d867e87dafd4
+  zh: 9ca2dec718c76a06
+/deepseek-ai-dsh-im-reply/understand-the-implementation:
+  en: 93d907a417c47462
+  zh: 1d2ceab7ee58a6b1
+/deepseek-ai-dsh-im-reply/understand-the-implementation/source-map:
+  en: e9c2006d6ed22c36
+  zh: 55d0cf00d6815308
+/deepseek-ai-dsh-im-reply/further-exploration:
+  en: b9bcba79b99acdaa
+  zh: 454a2f06111f21d6
+/deepseek-ai-dsh-im-reply/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-im-reply/model-experience/drafting-prompt:
+  en: 3a9b18782e422182
+  zh: 3a9b18782e422182
+/deepseek-ai-dsh-im-reply/model-experience/drafting-prompt/what-the-model-sees:
+  en: f9f10bf49a765e40
+  zh: ace88b4409fa8171
+/deepseek-ai-dsh-im-reply/model-experience/drafting-prompt/token-effect:
+  en: b5ad58e7a37ebcc4
+  zh: 38ba8b9840e2c84d
+/deepseek-ai-dsh-im-reply/model-experience/drafting-prompt/kv-cache-effect:
+  en: ad90e2a4a8567d8b
+  zh: 3efb69b87471e313
+/deepseek-ai-dsh-im-reply/model-experience/drafting-persona-in-the-system-prompt:
+  en: c086a2018e3afae1
+  zh: d9dd6e9a46f6d47c
+/deepseek-ai-dsh-im-reply/model-experience/drafting-persona-in-the-system-prompt/what-the-model-sees:
+  en: f8233c4a35865d3c
+  zh: b38617a6cd334939
+/deepseek-ai-dsh-im-reply/model-experience/drafting-persona-in-the-system-prompt/what-the-model-sees/drafting-persona:
+  en: 55315243be3f0fa1
+  zh: 55315243be3f0fa1
+/deepseek-ai-dsh-im-reply/model-experience/drafting-persona-in-the-system-prompt/token-effect:
+  en: c37558fc389d83d6
+  zh: c3a86a16322f1090
+/deepseek-ai-dsh-im-reply/model-experience/drafting-persona-in-the-system-prompt/kv-cache-effect:
+  en: 78da6c3ae4ec664b
+  zh: 8cdc941c5a009904
+/deepseek-ai-dsh-im-reply/model-experience/im-guidance-replacement-in-the-system-prompt:
+  en: 6d0379203495cac6
+  zh: 4c93b762dc3afd28
+/deepseek-ai-dsh-im-reply/model-experience/im-guidance-replacement-in-the-system-prompt/what-the-model-sees:
+  en: 001718236bb4248c
+  zh: b1513d3894e395d8
+/deepseek-ai-dsh-im-reply/model-experience/im-guidance-replacement-in-the-system-prompt/what-the-model-sees/proxy-im-guidance:
+  en: 7da883b6ec64ca4c
+  zh: 7da883b6ec64ca4c
+/deepseek-ai-dsh-im-reply/model-experience/im-guidance-replacement-in-the-system-prompt/token-effect:
+  en: da0637fe386f5734
+  zh: 4fb1174f6a7db317
+/deepseek-ai-dsh-im-reply/model-experience/im-guidance-replacement-in-the-system-prompt/kv-cache-effect:
+  en: 61cb278124890aac
+  zh: 6855a29de0e2f7f3
+/deepseek-ai-dsh-im-reply/model-experience/dm-reply-dm-resolve:
+  en: 4bdcbb32672d52a9
+  zh: 4bdcbb32672d52a9
+/deepseek-ai-dsh-im-reply/model-experience/dm-reply-dm-resolve/what-the-model-sees:
+  en: 31e614dd130b2381
+  zh: 6d92362a84c773fa
+/deepseek-ai-dsh-im-reply/model-experience/dm-reply-dm-resolve/token-effect:
+  en: a9dd762552b120d7
+  zh: 23bd2fa07d70a0cb
+/deepseek-ai-dsh-im-reply/model-experience/dm-reply-dm-resolve/kv-cache-effect:
+  en: f04a824677b77677
+  zh: dfc82ce0f6cb84ca
+/deepseek-ai-dsh-im-reply/known-limitations-and-deferred-work:
+  en: 7adc67ad977fbad3
+  zh: 6c46d322f67479d4
+/deepseek-ai-dsh-im-reply/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

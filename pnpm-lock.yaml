@@ -12812,6 +12812,9 @@ importers:
       '@deepseek-ai/dsh-im':
         specifier: workspace:*
         version: link:../im
+      '@deepseek-ai/dsh-im-reply':
+        specifier: workspace:*
+        version: link:../im-reply
       '@deepseek-ai/dsh-im-session-commands':
         specifier: workspace:*
         version: link:../im-session-commands
@@ -12876,6 +12879,55 @@ importers:
       js-yaml:
         specifier: ^4.1.1
         version: 4.3.2
+
+  packages/experimental/im-reply:
+    dependencies:
+      '@deepseek-ai/schemastery':
+        specifier: link:../../../vendor/schemastery
+        version: link:../../../vendor/schemastery
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
+      '@deepseek-ai/cordis-plugin-im-core':
+        specifier: workspace:~
+        version: link:../../../vendor/im/core
+      '@deepseek-ai/dsh-agent-preset-registry':
+        specifier: workspace:*
+        version: link:../../preset/agent-preset-registry
+      '@deepseek-ai/dsh-brand':
+        specifier: workspace:*
+        version: link:../../util/brand
+      '@deepseek-ai/dsh-cli-account':
+        specifier: workspace:*
+        version: link:../../connector/cli-account
+      '@deepseek-ai/dsh-commands':
+        specifier: workspace:*
+        version: link:../../interaction/commands
+      '@deepseek-ai/dsh-feishu':
+        specifier: workspace:*
+        version: link:../../connector/feishu
+      '@deepseek-ai/dsh-im':
+        specifier: workspace:*
+        version: link:../im
+      '@deepseek-ai/dsh-storage-domain':
+        specifier: workspace:*
+        version: link:../../storage/storage-domain
+      '@deepseek-ai/dsh-subprocess':
+        specifier: workspace:*
+        version: link:../../subprocess/subprocess
+      '@deepseek-ai/dsh-system-prompt':
+        specifier: workspace:*
+        version: link:../../core/system-prompt
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
+      '@deepseek-ai/dsh-user-approval':
+        specifier: workspace:*
+        version: link:../../interaction/user-approval
 
   packages/experimental/im-session-commands:
     dependencies:

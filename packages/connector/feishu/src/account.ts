@@ -15,7 +15,8 @@ const User = z.object({
   userName: z.string().optional(),
   openId: z.string().optional(),
 })
-const Status = z.object({ appId: z.string().min(1), identities: z.object({ user: User }) })
+/** The verified account command includes the app and the user identity within that app. */
+export const accountStatusSchema = z.object({ appId: z.string().min(1), identities: z.object({ user: User }) })
 const LoginLink = z.object({ event: z.literal('device_authorization'), verification_uri_complete: z.string() })
 const LoginComplete = z.object({ event: z.literal('authorization_complete'), user_open_id: z.string().min(1), missing: z.array(z.string()) })
 const CONFIG_LINK = /^\s*(https:\/\/\S+)\s*$/u
@@ -104,7 +105,7 @@ async function check(control: Control, signal: AbortSignal): Promise<Check> {
     if (!NotConfigured.safeParse(parseJson(args, result.stderr)).success) throw new Error('feishu: auth status failed')
     return record(control, { state: 'unconfigured' })
   }
-  const status = Status.parse(parseJson(args, result.stdout))
+  const status = accountStatusSchema.parse(parseJson(args, result.stdout))
   const appId = brandString<FeishuAppId>(status.appId)
   const user = status.identities.user
   const account: FeishuAccountState = user.available && user.verified === true

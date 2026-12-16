@@ -19,7 +19,7 @@ import { accountText } from './text.ts'
 import type { CliAccountHandle, CliAccountRegistration, CliAccountView } from './types.ts'
 
 export type { CliPathContext } from './context.ts'
-export type { CliCommandResult, CliRunOptions } from './executor.ts'
+export { CliCommandExecutor, type CliCommandExecutorOptions, type CliCommandResult, type CliRunOptions } from './executor.ts'
 export type * from './types.ts'
 
 declare module '@deepseek-ai/cordis' {

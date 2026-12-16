@@ -82,3 +82,18 @@
     # shared session as model input.
     - id: im-session-commands
       name: '@deepseek-ai/dsh-im-session-commands'
+
+    # Private-message proxy answering: poll the owner's Feishu DMs through the
+    # feishu connector's managed lark-cli, draft every unanswered whitelisted
+    # message in its own isolated session, and send back as the owner only after
+    # the owner approves the exact text. Switched off: it needs a model route, a
+    # working directory, and the `feishu` connector row loaded (it installs
+    # lark-cli and owns the CLI login the proxy answers as), so an operator
+    # patch supplies its full `config` and drops `disabled` to enable it. The
+    # owner is the account logged into lark-cli — no identifier is hand-copied;
+    # `larkBinDir` only overrides where the executable lives. An operator patch
+    # adds the required `ownerChatKey`, `cwd`, `provider` and `model` alongside
+    # `enabled: true`.
+    - id: im-reply
+      name: '@deepseek-ai/dsh-im-reply'
+      disabled: true
