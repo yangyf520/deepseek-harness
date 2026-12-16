@@ -20,6 +20,8 @@ import { copy, FEISHU_PACKAGE, operations, presentAccount } from './presentation
 import { FeishuSkillProvider } from './skills.ts'
 import type { FeishuAccountState, FeishuCommand, FeishuOperationKind, FeishuPhase } from './types.ts'
 
+export { createLarkHandle, type DmAuthStatus, type DmMessage, type DmProvider, type LarkHandle, type SendResult } from './messages.ts'
+
 /** Plugin name. */
 export const name = 'feishu'
 

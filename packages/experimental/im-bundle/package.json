@@ -72,7 +72,8 @@
     "@deepseek-ai/dsh-im-connector-lark": "workspace:*",
     "@deepseek-ai/dsh-im-connector-qq": "workspace:*",
     "@deepseek-ai/dsh-im": "workspace:*",
-    "@deepseek-ai/dsh-im-session-commands": "workspace:*"
+    "@deepseek-ai/dsh-im-session-commands": "workspace:*",
+    "@deepseek-ai/dsh-im-reply": "workspace:*"
   },
   "dsh": {
     "bundle": {

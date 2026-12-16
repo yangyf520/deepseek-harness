@@ -39,6 +39,7 @@ import { findKnownChat, ImStore, inputBytes } from './store.ts'
 import { applyTools } from './tools.ts'
 
 export type * from './api.ts'
+export { WriteQueue } from './serial.ts'
 export { ImError } from './error.ts'
 export type { ImMediaFileItem, ImMediaItem, ImMediaKind, ImMediaRef } from './media.ts'
 
