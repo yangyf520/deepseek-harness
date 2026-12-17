@@ -5,6 +5,7 @@
  * the shared runtime. Tests import this module rather than the Loader entry.
  * @module @deepseek-ai/dsh-im-reply/src/runtime
  */
+import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { h } from '@deepseek-ai/cordis-plugin-im-core'
@@ -16,7 +17,40 @@ import { defineDomain, domainTable, type Domain } from '@deepseek-ai/dsh-storage
 import type { WriteQueue } from '@deepseek-ai/dsh-im'
 import type { ToolRestriction } from '@deepseek-ai/dsh-tools'
 import { z as zod } from 'zod'
-import type { DmAuthStatus, DmMessage, DmProvider, SendResult } from '@deepseek-ai/dsh-feishu'
+import type { PublishedPage, Section } from './knowledge.ts'
+import type { LarkHandle, DmAuthStatus, DmMessage, DmProvider, SendResult } from '@deepseek-ai/dsh-feishu'
+
+/** Read-only catalog for one verified owner. The literal star is an explicit publication decision.
+ * @param rt - host publication registry.
+ * @param peer - exact recipient, omitted for personal Web.
+ * @returns shared items plus that recipient's existing grants.
+ */
+export function publishedFor(rt: ImReplyRuntime, peer?: string): (Section | PublishedPage)[] {
+  const items: (Section | PublishedPage)[] = rt.config.knowledge.filter(item =>
+    (item.owner === rt.ownerOpenId || item.owner === '*') && (item.peer === '*' || item.peer === peer))
+  if (rt.config.sharedWikiDir && rt.wikiContext) {
+    for (const [, page] of rt.domain.table('published').entries()) {
+      if (page.owner === rt.ownerOpenId) items.push(page)
+    }
+  }
+  return items
+}
+
+/** Catalog fields shared by both presets. */
+export const sectionFields = {
+  ref: z.string().min(1).required(), title: z.string().min(1).required(), document: z.string().min(1).required(),
+  heading: z.string().min(1).required(), revision: z.natural().min(1).required(),
+}
+
+/**
+ * Scope private settings, presets and chat keys to the app that issued the open ID.
+ * @param app - Feishu app ID.
+ * @param owner - user open ID.
+ * @returns stable identifier for the account.
+ */
+export function accountKey(app: string, owner: string): string {
+  return draftDigest(app + ':' + owner).slice(0, 32)
+}
 
 /**
  * Explain the CLI identity check in the owner chat or a startup diagnostic.
@@ -37,6 +71,8 @@ export function authReport(auth: DmAuthStatus): string {
  */
 /** Validated plugin configuration; the schemastery value supplies every default. */
 export interface ImReplyConfig {
+  /** Allowed Feishu open IDs. A lone star enables cloud self-service. Empty preserves CLI mode. */
+  webOwners: string[]
   /** Master switch. Off by default so no user-token search runs until the operator enables it knowingly. */
   enabled: boolean
   /** Global chat key of the owner↔bot private chat (`lark:cli_xxx|oc_xxx`): the reply and receipt channel. */
@@ -44,9 +80,9 @@ export interface ImReplyConfig {
   /** Absolute working directory of every drafting session. */
   cwd: string
   /** Explicit model-provider route for the drafting session. */
-  provider: string
+  provider?: string
   /** Model id on that provider route. */
-  model: string
+  model?: string
   /** Agent preset the drafting session mounts (registers `dm_reply` and the persona). */
   agentPreset: string
   /** Poll cadence, ms. Smaller values reach the channel more often and risk user-token search rate limits. */
@@ -63,6 +99,28 @@ export interface ImReplyConfig {
   rateLimitPerDay: number
   /** Recent inbound messages assembled into the drafting prompt for one peer. */
   contextMessageLimit: number
+  /** Maximum simultaneous peer history requests per scan. */
+  historyConcurrency: number
+  /** Only this owner's explicitly shared Wiki space can supply remote search hints. */
+  sharedSpace?: {
+    /** Open ID that may search this space. */
+    owner: string
+    /** Feishu Wiki space identifier. */
+    id: string
+  } | undefined
+  /** Optional absolute directory dedicated to reviewed shared Wiki pages. */
+  sharedWikiDir?: string
+  /** Dedicated root containing only reviewed support skills. */
+  supportSkillDir?: string
+  /** A peer of '*' publishes to all whitelisted peers of the same owner. */
+  knowledge: (Section & {
+    /** Recipient open ID or a literal star for the selected audience. */
+    peer: string
+    /** Feishu open ID that granted access to this section. */
+    owner: string
+  })[]
+  /** Maximum characters returned from a published heading. */
+  knowledgeMaxChars: number
   /** Inbound deny keywords; a private message whose text matches one is skipped without a model turn. */
   denyKeywords: string[]
   /** Seconds a confirmation card stays answerable before the approval bridge settles it `cancelled`. */
@@ -81,19 +139,40 @@ export interface ImReplyConfig {
   larkBinDir?: string
 }
 
+/** Resolve a pinned route or inherit the active user’s model at admission.
+ * @param rt - account running inside its verified user space.
+ * @returns provider and model for the IM session.
+ */
+export function replyModel(rt: ImReplyRuntime): { provider: string; model: string } {
+  const { provider, model } = rt.config
+  if (provider && model) return { provider, model }
+  const route = rt.ctx.get('agentDefaultModel')?.currentSelection()
+  if (!route) throw new Error('私信代答缺少默认模型')
+  return { provider: route.provider, model: route.model }
+}
+
 /** Runtime schema for {@link ImReplyConfig}; every defaulted field is optional in the authored config. */
 export const Config: z<Partial<ImReplyConfig>, ImReplyConfig> = z.object({
+  webOwners: z.array(z.string().min(1)).default([]),
   enabled: z.boolean().default(false),
   ownerChatKey: z.string().min(1),
   cwd: z.string().min(1),
-  provider: z.string().min(1),
-  model: z.string().min(1),
+  provider: z.string().min(1).required(false),
+  model: z.string().min(1).required(false),
   agentPreset: z.string().default('im-reply'),
-  pollIntervalMs: z.natural().min(1000).default(30000),
+  pollIntervalMs: z.natural().min(1000).default(15000),
   initialLookbackMs: z.natural().min(1000).default(900_000),
   rateLimitPerHour: z.natural().default(6),
   rateLimitPerDay: z.natural().default(50),
-  contextMessageLimit: z.natural().default(20),
+  contextMessageLimit: z.natural().min(1).default(20),
+  sharedSpace: z.union([z.object({
+    owner: z.string().min(1).required(), id: z.string().min(1).required(),
+  }), z.const(undefined)]),
+  sharedWikiDir: z.string().min(1).required(false),
+  supportSkillDir: z.string().min(1).required(false),
+  knowledge: z.array(z.object({ ...sectionFields, peer: z.string().min(1).required(), owner: z.string().min(1).required() })).default([]),
+  knowledgeMaxChars: z.natural().min(1).default(4000),
+  historyConcurrency: z.natural().min(1).default(3),
   denyKeywords: z.array(z.string()).default([]),
   approvalTtlSeconds: z.natural().default(600),
   pollOverlapMs: z.natural().min(60_000).default(120_000),
@@ -174,13 +253,25 @@ export interface PendingEntry {
    * which case the stale re-check falls back to {@link PendingEntry.createTimeMs}.
    */
   sequence?: number | undefined
+  /** Hash of the exact question admitted to the drafting session. */
+  sourceDigest?: string | undefined
 }
+
+const preferences = zod.object({
+  enabled: zod.boolean(), scope: zod.enum(['selected', 'all', 'except']),
+  excluded: zod.array(zod.object({ openId: zod.string(), name: zod.string() })),
+  since: zod.number(), owner: zod.string(), chat: zod.string(),
+})
+
+/** Personal consent and exclusions are separate from the trusted knowledge audience. */
+export type Preferences = zod.infer<typeof preferences>
 
 /** The `im_reply` storage domain: whitelist, pause, rate, sent receipts, poll cursor, and pending inbound. */
 export const imReplyDomain = defineDomain({
   name: 'im_reply',
   version: 2,
   tables: {
+    settings: domainTable<'owner', Preferences>(preferences),
     whitelist: domainTable<string, WhitelistEntry>(zod.object({ openId: zod.string(), name: zod.string() })),
     paused: domainTable<string, PauseEntry>(
       zod.object({ untilMs: zod.number().nullable(), reason: zod.enum(['owner_replied', 'manual', 'recalled']) }),
@@ -193,10 +284,14 @@ export const imReplyDomain = defineDomain({
       }),
     ),
     cursor: domainTable<'poll', CursorEntry>(zod.object({ iso: zod.string() })),
+    published: domainTable(zod.object({
+      ref: zod.string(), title: zod.string(), owner: zod.string(), digest: zod.string(), revision: zod.number(),
+    })),
+    evidence: domainTable<string, string[]>(zod.array(zod.string())),
     pending: domainTable<string, PendingEntry>(
       zod.object({
         peerOu: zod.string(), chatId: zod.string(), name: zod.string(), createTimeMs: zod.number(),
-        sequence: zod.number().optional(),
+        sequence: zod.number().optional(), sourceDigest: zod.string().optional(),
       }),
     ),
   },
@@ -213,20 +308,31 @@ export type ImReplyDomain = Domain<typeof imReplyDomain>
 /** Shared runtime for every `dsh-im-reply` extension point. */
 export interface ImReplyRuntime {
   readonly ctx: Context
+  /** Present only while the Wiki filesystem and sandbox services are mounted. */
+  wikiContext?: Context
   readonly config: ImReplyConfig
   readonly domain: ImReplyDomain
   readonly provider: DmProvider
+  readonly searchSpace: LarkHandle['searchSpace']
+  readonly personalDocs?: LarkHandle['personalDocs']
+  readonly readSection: LarkHandle['readSection']
   /**
    * The signed-in owner's platform open_id, resolved from {@link DmProvider.authStatus}: the account logged into the
    * CLI is the owner, so no identifier is hand-copied into configuration. Empty until a verified identity is known.
    * The command listener probes again when mount-time auth had not yet produced one.
    */
   ownerOpenId: string
+  ownsSpace?: () => boolean
+  prefix?: string
+  preferences?: Preferences
+  stopPolling?: () => Promise<void>
+  bindOwner?: (key: string) => Promise<void>
   /**
    * Why the most recent owner-side confirmation card did not reach the owner chat; empty when none has failed. Held
    * in memory only, and read by `/im-reply status`, so an operator can tell a draft the owner declined from one whose
    * card never arrived without a log surface.
    */
+  deliveryFailed?: boolean
   lastCardFailure: string
   /** Serialize final checks and sends across all peers. */
   sends: WriteQueue
@@ -247,12 +353,21 @@ declare module '@deepseek-ai/cordis' {
      * Provided once in the plugin's `apply`; the preset-mounted tool plugin resolves it up the scope chain, so the
      * domain is opened a single time even though the `dm_reply` tool runs inside a per-peer agent scope.
      */
-    imReply: ImReplyRuntime
+    imReply: { accounts: ReadonlyMap<string, ImReplyRuntime>; appId?: string }
   }
 }
 
-/** Only tools contributed by the local preset can act in a proxy session. */
-export const PROXY_TOOL_RESTRICTION = { allow: [] } satisfies ToolRestriction
+/**
+ * @param config - Enabled capabilities of the private reply preset.
+ * @returns Only tools inherited from this preset, excluding general agent tools.
+ */
+export function proxyTools(config: ImReplyConfig): ToolRestriction {
+  const allow = ['dm_reply', 'dm_resolve']
+  if (config.supportSkillDir) allow.push('support_skill')
+  if (config.sharedWikiDir) allow.push('knowledge_publish')
+  if (config.knowledge.length || config.sharedWikiDir || config.sharedSpace) allow.push('knowledge_search', 'knowledge_read')
+  return { allow }
+}
 
 /** Messages one search page carries. */
 const PAGE_SIZE = 50
@@ -264,16 +379,39 @@ const PAGE_SIZE = 50
  */
 const MAX_SEARCH_PAGES = 10
 
-/** Whether an inbound text hits a configured deny keyword (case-insensitive substring). */
-function denied(rt: ImReplyRuntime, text: string): boolean {
-  const needle = text.toLowerCase()
-  return rt.config.denyKeywords.some(keyword => keyword.length > 0 && needle.includes(keyword.toLowerCase()))
+/** Check before model admission, card rendering and delivery.
+ * @param rt - configured keywords and platform identifiers.
+ * @param text - untrusted text.
+ * @returns whether to withhold the whole field.
+ */
+export function denied(rt: ImReplyRuntime, text: string): boolean {
+  const normalized = text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+  const needle = normalized.toLowerCase()
+  const compact = needle.replace(/\s+/gu, '')
+  return PRIVATE_DATA.test(compact) || SECRET_FIELD.test(compact) || PRIVATE_LINK.test(compact)
+    || EGRESS.test(normalized) || CREDENTIAL.test(normalized) || rt.provider.leaksPlatformId(normalized)
+    || rt.config.denyKeywords.some(keyword => keyword.trim() && compact.includes(keyword.normalize('NFKC').toLowerCase().replace(/\s+/gu, '')))
 }
 
 /** Name the proxy uses for a peer: the operator's own label, else the display name on the inbound message. */
 function peerName(entryName: string, message: DmMessage, peerOu: string): string {
   if (entryName.length > 0) return entryName
   return message.senderName.length > 0 ? message.senderName : peerOu
+}
+
+/**
+ * Check personal consent independently of temporary pauses.
+ * @param rt - owner runtime.
+ * @param peer - inbound sender.
+ * @returns whether drafting and sending are in scope.
+ */
+export function allowsPeer(rt: ImReplyRuntime, peer: string): boolean {
+  if (!rt.config.enabled || rt.ownsSpace?.() === false || !peer || peer === rt.ownerOpenId) return false
+  const prefs = rt.preferences
+  if (prefs && !/^ou_[A-Za-z0-9_-]+$/u.test(peer)) return false
+  if (prefs?.excluded.some(item => item.openId === peer)) return false
+  if (prefs && prefs.scope !== 'selected') return true
+  return rt.domain.table('whitelist').get(peer) !== undefined
 }
 
 /** Sync one active conversation using the same history as the send check. */
@@ -284,44 +422,60 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
   const message = history[0]
   if (!message) throw new Error('Empty Feishu history for an active chat')
   const entry = domain.table('whitelist').get(peerOu)
-  if (!entry || pauseActive(domain.table('paused').get(peerOu), Date.now())) return
+  if (message.createTimeMs < (rt.preferences?.since ?? 0) || !allowsPeer(rt, peerOu) || pauseActive(domain.table('paused').get(peerOu), Date.now())) return
   const pending = domain.table('pending')
   const id = message.messageId
   if (message.deleted) return pausePeer(rt, peerOu, 'recalled')
+  const existing = pending.get(id)
+  if (existing && existing.sourceDigest !== draftDigest(message.text)) {
+    await stopPeerWork(rt, peerOu)
+    await notifyOwner(rt, '待答消息已被编辑，旧草稿已作废，请核对原聊天。')
+    return
+  }
   const superseded = [...pending.entries()].some(([key, row]) => row.peerOu === peerOu && key !== id)
   if (superseded) await stopPeerWork(rt, peerOu)
   if (message.senderId !== peerOu || message.senderType !== 'user' || !message.text.trim()) return
-  const key = KEY_PREFIX + peerOu
+  const key = (rt.prefix ?? KEY_PREFIX) + peerOu
   const sessions = rt.ctx.im.sessions
   if (sessions.deliveredTo(key, id) !== undefined || domain.table('sent').get(id)) return
-  const name = peerName(entry.name, message, peerOu)
+  const label = peerName(entry?.name ?? '', message, peerOu)
+  const name = denied(rt, label) ? '同事' : label
   if (denied(rt, message.text)) {
     await rt.ctx.im.send(brandString<ImChatKey>(config.ownerChatKey),
-      h.text(`已跳过 ${name} 的私信（命中禁答词），未进入拟稿。`), { operationId: KEY_PREFIX + 'skip:' + id })
+      h.text(`已跳过 ${name} 的私信（可能含敏感信息），未进入拟稿。`), { operationId: (rt.prefix ?? KEY_PREFIX) + 'skip:' + id })
     return
+  }
+  const evidence = domain.table('evidence')
+  const route = replyModel(rt)
+  const previous = sessions.get(key)?.composition
+  if (evidence.get(peerOu) || (previous && (previous.provider !== route.provider || previous.model !== route.model))) {
+    await sessions.reset(key, 'reply-context-refresh')
+    await evidence.delete(peerOu)
   }
   const record = await sessions.ensure({
     key, owner: 'im-reply',
     composition: {
-      agentPreset: config.agentPreset, cwd: config.cwd, provider: config.provider,
-      model: config.model, restrict: PROXY_TOOL_RESTRICTION,
+      agentPreset: config.agentPreset, cwd: config.cwd, ...route, restrict: proxyTools(config),
     },
     bindings: [{ chat: brandString<ImChatKey>(config.ownerChatKey), writable: true, home: true }],
   })
   signal.throwIfAborted()
-  if (!domain.table('whitelist').get(peerOu) || pauseActive(domain.table('paused').get(peerOu), Date.now())) return
+  if (!allowsPeer(rt, peerOu) || pauseActive(domain.table('paused').get(peerOu), Date.now())) return
   // An interrupted exchange may never have reached the model. Replay the filtered window in that case.
   const anchor = superseded ? -1 : history.findIndex(item =>
     item.senderId === peerOu && sessions.deliveredTo(key, item.messageId) === record.sessionId)
   const lines = (anchor < 0 ? history : history.slice(0, anchor)).toReversed()
-    .filter(item => !item.deleted && item.text.trim() && item.senderType === 'user' && !denied(rt, item.text)
+    .filter(item => item.createTimeMs >= (rt.preferences?.since ?? 0) && !item.deleted && item.text.trim() && item.senderType === 'user' && !denied(rt, item.text)
       && (item.senderId === peerOu || item.senderId === rt.ownerOpenId))
     .map(item => ({ speaker: item.senderId === peerOu ? 'peer' : 'owner', text: item.text }))
   const prompt = JSON.stringify({
     peer: name, source_message_id: id, context: anchor < 0 ? 'recent' : 'incremental', oldest_first: lines,
   })
-  await pending.put(id, { peerOu, chatId, name, createTimeMs: message.createTimeMs, sequence: message.sequence })
+  await pending.put(id, {
+    peerOu, chatId, name, createTimeMs: message.createTimeMs, sequence: message.sequence, sourceDigest: draftDigest(message.text),
+  })
   // An unadmitted IM intent can still be retried by the host after deliver rejects.
+  signal.throwIfAborted()
   await sessions.deliver(record.sessionId, { id, mode: 'followup', content: [{ type: 'text', text: prompt }] })
 }
 
@@ -333,7 +487,7 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
 export async function recoverInterrupted(rt: ImReplyRuntime): Promise<void> {
   const pending = rt.domain.table('pending')
   const interrupted = [...pending.entries()].filter(([id, row]) =>
-    rt.ctx.im.sessions.deliveredTo(KEY_PREFIX + row.peerOu, id) !== undefined)
+    rt.ctx.im.sessions.deliveredTo((rt.prefix ?? KEY_PREFIX) + row.peerOu, id) !== undefined)
   if (!interrupted.length) return
   await pending.deleteMany(interrupted.map(([id]) => id))
   await notifyOwner(rt, `代答重启前有 ${interrupted.length} 轮对话未完成，旧确认已失效。请核对飞书私聊。`)
@@ -375,22 +529,27 @@ export async function pausePeer(
 export async function runTick(rt: ImReplyRuntime, signal: AbortSignal): Promise<void> {
   const { config, domain, provider } = rt
   const now = Date.now()
-  const whitelist = [...domain.table('whitelist').keys()].filter(peer =>
-    peer !== rt.ownerOpenId && !pauseActive(domain.table('paused').get(peer), now))
-  if (whitelist.length === 0) return
+  if (!config.enabled || rt.ownsSpace?.() === false) return
+  signal.throwIfAborted()
+  const selected = (rt.preferences?.scope ?? 'selected') === 'selected'
+  const whitelist = !selected ? [] : [...domain.table('whitelist').keys()].filter(peer =>
+    allowsPeer(rt, peer) && !pauseActive(domain.table('paused').get(peer), now))
+  if (selected && whitelist.length === 0) return
   const owner = await provider.authStatus(signal)
   if (!owner.connected || owner.openId !== rt.ownerOpenId) {
     if (!rt.searchFailureNotified) await notifyOwner(rt, '飞书登录身份无法核实，已停止读取私信。请检查 /im-reply auth。')
     rt.searchFailureNotified = true
     return
   }
+  signal.throwIfAborted()
   const cursor = domain.table('cursor').get('poll')
   // A stored cursor resumes from an overlapped window; without one, the catch-up window is its own setting rather
   // than the cadence, so a restart after downtime can still answer a recent DM.
   const sinceMs = cursor === undefined
     ? now - config.initialLookbackMs
     : Math.max(0, Date.parse(cursor.iso) - config.pollOverlapMs)
-  const since = Number.isFinite(sinceMs) ? provider.formatSearchTime(sinceMs) : provider.formatSearchTime(now - config.initialLookbackMs)
+  const start = Number.isFinite(sinceMs) ? sinceMs : now - config.initialLookbackMs
+  const since = provider.formatSearchTime(Math.max(start, rt.preferences?.since ?? 0))
   let batch: DmMessage[]
   try {
     batch = await provider.searchInbound({
@@ -412,25 +571,33 @@ export async function runTick(rt: ImReplyRuntime, signal: AbortSignal): Promise<
   const active = new Map<string, string>()
   for (const [, row] of domain.table('pending').entries()) active.set(row.peerOu, row.chatId)
   for (const message of batch) {
+    signal.throwIfAborted()
+    if (message.createTimeMs < (rt.preferences?.since ?? 0)) continue
     const peer = message.senderId
-    if (message.senderType !== 'user' || peer === rt.ownerOpenId || !domain.table('whitelist').get(peer)) continue
+    if (rt.preferences && config.ownerChatKey.endsWith('|' + message.chatId)) continue
+    if (message.senderType !== 'user' || peer === rt.ownerOpenId || !allowsPeer(rt, peer)) continue
     if (pauseActive(domain.table('paused').get(peer), now)) continue
     if (message.deleted) await pausePeer(rt, peer, 'recalled')
     else active.set(peer, message.chatId)
   }
-  let deliveryFailed = false
-  for (const [peer, chatId] of active) {
-    if (signal.aborted) return
-    if (!domain.table('whitelist').get(peer) || pauseActive(domain.table('paused').get(peer), now)) continue
-    try {
-      await syncPeer(rt, peer, chatId, signal)
-    } catch (error) {
-      deliveryFailed = true
-      rt.ctx.logger.warn('im-reply chat sync failed: %s', error instanceof Error ? error.name : 'unknown error')
+  const peers = active.entries()
+  async function refresh(): Promise<boolean> {
+    let complete = true
+    for (const [peer, chatId] of peers) {
+      if (signal.aborted) return false
+      if (!allowsPeer(rt, peer) || pauseActive(domain.table('paused').get(peer), now)) continue
+      try {
+        await syncPeer(rt, peer, chatId, signal)
+      } catch (error) {
+        complete = false
+        rt.ctx.logger.warn('im-reply chat sync failed: %s', error instanceof Error ? error.name : 'unknown error')
+      }
     }
+    return complete
   }
+  const results = await Promise.all(Array.from({ length: Math.min(active.size, config.historyConcurrency) }, refresh))
   // Hold the cursor when a delivery failed: advancing it would drop that message once the overlap window slides past.
-  if (!deliveryFailed && latest > 0) await domain.table('cursor').put('poll', { iso: provider.formatSearchTime(latest) })
+  if (!signal.aborted && results.every(Boolean) && latest > 0) await domain.table('cursor').put('poll', { iso: provider.formatSearchTime(latest) })
 }
 
 /**
@@ -442,7 +609,7 @@ export function startPolling(rt: ImReplyRuntime): void {
   const { config } = rt
   if (!config.enabled) return
   const abort = new AbortController()
-  rt.ctx.effect(() => {
+  const start = () => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async (): Promise<void> => {
       try {
@@ -458,7 +625,9 @@ export function startPolling(rt: ImReplyRuntime): void {
       abort.abort()
       await active
     }
-  }, 'im-reply.poll()')
+  }
+  if (rt.preferences) rt.stopPolling = start()
+  else rt.ctx.effect(start, 'im-reply.poll()')
 }
 
 const HOUR_MS = 3_600_000
@@ -478,7 +647,11 @@ function sendCounts(rt: ImReplyRuntime): { hour: number; day: number } {
 }
 
 /** Channel-neutral egress tripwires: filesystem paths or key-shaped secrets that must never leave as a reply body. */
-const EGRESS = /(\/Users\/|\/home\/|[A-Za-z]:\\[^\s]|sk-[A-Za-z0-9]{8,})/
+const EGRESS = /(\/Users\/|\/home\/|[a-z]:\\[^\s]|sk-[\w-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/iu
+const PRIVATE_DATA = /(?:密码|验证码|密钥|口令)(?:是|为|[:=])?\d{4,}|(?:密码|密钥|口令)(?:是|为|[:=])[^，。！？]{3,}/u
+const SECRET_FIELD = /(?:(?:refresh|access)[_-]?token|app[_-]?secret|authorization|cookie|session[_-]?id|password|api[_-]?key)["']?[:=]/u
+const PRIVATE_LINK = /https?:\/\/[^/]*(?:feishu\.cn|larksuite\.com)\/(?:docx?|wiki|sheets|base)\//u
+const CREDENTIAL = /(\bbearer\s+[\w.-]+|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret|密码|验证码|密钥)["']?\s*[:=]\s*\S)/iu
 
 /** Outcome of one gate run. */
 export type GateResult =
@@ -532,22 +705,31 @@ async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: Abort
   }
 
   if (!config.enabled) return { status: 'refused', reason: 'disabled' }
-  if (domain.table('whitelist').get(req.peerOu) === undefined) return { status: 'refused', reason: 'not_whitelisted' }
+  if (!allowsPeer(rt, req.peerOu)) return { status: 'refused', reason: 'not_whitelisted' }
   if (pauseActive(domain.table('paused').get(req.peerOu), Date.now())) {
     return { status: 'refused', reason: 'paused' }
   }
 
   const owner = await provider.authStatus(signal)
   if (!owner.connected || owner.openId !== rt.ownerOpenId) return { status: 'refused', reason: 'identity_changed' }
+  const evidence = domain.table('evidence').get(req.peerOu) ?? []
+  for (const fingerprint of evidence) {
+    const section = publishedFor(rt, req.peerOu).find(item => draftDigest(JSON.stringify(item)) === fingerprint)
+    if (!section || ('document' in section
+      && !await rt.readSection(section.document, section.heading, section.revision, signal).catch(() => undefined))) {
+      await notifyOwner(rt, '资料版本或权限无法核实，草稿未发送，请检查飞书原文。')
+      return { status: 'refused', reason: 'knowledge_unavailable' }
+    }
+  }
   const [latest] = await provider.history(req.chatId, 1, signal)
   if (latest?.senderId === rt.ownerOpenId) return { status: 'refused', reason: 'owner_replied' }
   if (!latest || latest.text !== req.sourceText || !latest.text.trim() || latest.deleted
     || latest.senderId !== req.peerOu || latest.messageId !== req.sourceMessageId
     || latest.senderType !== 'user' || denied(rt, latest.text)) return { status: 'refused', reason: 'stale' }
-  if (signal.aborted || !domain.table('whitelist').get(req.peerOu)
+  if (signal.aborted || !allowsPeer(rt, req.peerOu)
     || pauseActive(domain.table('paused').get(req.peerOu), Date.now())) return { status: 'refused', reason: 'cancelled' }
 
-  if (EGRESS.test(req.draftText) || provider.leaksPlatformId(req.draftText)) return { status: 'refused', reason: 'egress' }
+  if (denied(rt, req.draftText)) return { status: 'refused', reason: 'egress' }
 
   const { hour, day } = sendCounts(rt)
   if (hour >= config.rateLimitPerHour) return { status: 'refused', reason: 'rate_hour' }
@@ -557,9 +739,15 @@ async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: Abort
   const pending = domain.table('pending')
   const row = pending.get(req.sourceMessageId)
   if (row?.peerOu !== req.peerOu || row.chatId !== req.chatId || !await pending.delete(req.sourceMessageId)) return { status: 'refused', reason: 'stale' }
+  if (!allowsPeer(rt, req.peerOu)) return { status: 'refused', reason: 'cancelled' }
+  signal.throwIfAborted()
   const key = digest(req.sourceMessageId, req.draftText)
   const result = await provider.sendAsUser({ peerId: req.peerOu, text: req.draftText, idempotencyKey: key }, signal)
     .catch((): SendResult => ({ ok: false, error: 'unknown_delivery' }))
+  rt.deliveryFailed = !result.ok
+  if (!result.ok && result.error !== 'unknown_delivery') {
+    await notifyOwner(rt, `给 ${req.name} 的私信发送失败，请在飞书中手动处理。`)
+  }
   if (!result.ok && result.error === 'unknown_delivery') {
     await notifyOwner(rt, `无法确认给 ${req.name} 的私信是否发出，请检查飞书聊天记录。`)
   }
@@ -612,8 +800,9 @@ export async function runImReplyCommand(
 ): Promise<CommandResult> {
   const { config, domain, provider } = rt
   const idHint = provider.idHint
-  const usage = `用法：/im-reply on <${idHint}> [显示名] · off [<${idHint}>] · status · auth · pause <${idHint}> · resume <${idHint}> · keywords`
+  const usage = `用法：/im-reply on <${idHint}> [显示名] · off [<${idHint}>] · status · auth · pause <${idHint}> · resume <${idHint}> · keywords · unpublish <经验标题>`
   const { verb, arg } = split(rawInput)
+  if (rt.preferences && (verb === 'on' || verb === 'off')) return { kind: 'error', text: '请在个人设置中修改代答范围和开关。' }
   switch (verb) {
     case 'on': {
       if (arg.length === 0) return { kind: 'error', text: `on 需要一个同事的 id（${idHint}）。\n${usage}` }
@@ -648,6 +837,13 @@ export async function runImReplyCommand(
       if (arg.length === 0) return { kind: 'error', text: `resume 需要一个同事的 id（${idHint}）。\n${usage}` }
       const existed = await domain.table('paused').delete(arg)
       return { kind: 'success', text: existed ? `已恢复对 ${arg} 的代答。` : `${arg} 本就未暂停。` }
+    }
+    case 'unpublish': {
+      const pages = domain.table('published')
+      const ids = [...pages.entries()].filter(([, page]) => page.owner === rt.ownerOpenId && page.title === arg).map(([id]) => id)
+      if (!ids.length) return { kind: 'error', text: '找不到已发布的经验，请输入完整标题。' }
+      await pages.deleteMany(ids)
+      return { kind: 'success', text: '已撤下共享经验，原文件仍保留。' }
     }
     case 'keywords': {
       const list = config.denyKeywords.length === 0 ? '（无）' : config.denyKeywords.join('、')
@@ -688,7 +884,7 @@ export function registerCommands(rt: ImReplyRuntime): void {
     definitionId: brandString<CommandDefinitionId>(DEFINITION_ID),
     name: 'im-reply',
     description: '管理私信代答：白名单、暂停、授权状态与禁答词',
-    input: { hint: 'on|off|status|auth|pause|resume|keywords' },
+    input: { hint: 'on|off|status|auth|pause|resume|keywords|unpublish' },
     handler: ({ rawInput, signal }) => runImReplyCommand(rt, rawInput, signal),
   })
 }
@@ -699,12 +895,12 @@ export function registerCommands(rt: ImReplyRuntime): void {
  * @param rt - the shared runtime.
  * @param peerOu - the peer whose draft work must stop.
  */
-async function stopPeerWork(rt: ImReplyRuntime, peerOu: string): Promise<void> {
+export async function stopPeerWork(rt: ImReplyRuntime, peerOu: string): Promise<void> {
   const pending = rt.domain.table('pending')
   const ids = [...pending.entries()].filter(([, row]) => row.peerOu === peerOu).map(([id]) => id)
   if (ids.length) await pending.deleteMany(ids)
   rt.cancelPeerApprovals(peerOu)
-  const record = rt.ctx.im.sessions.get(`${KEY_PREFIX}${peerOu}`)
+  const record = rt.ctx.im.sessions.get(`${rt.prefix ?? KEY_PREFIX}${peerOu}`)
   if (record !== undefined) await rt.ctx.im.sessions.stop(record.sessionId)
 }
 
@@ -734,6 +930,11 @@ export async function handleImReplyMessage(
   next: () => Promise<ImOutcome>,
 ): Promise<ImOutcome> {
   const command = event.message.command
+  if (rt.preferences && event.message.sender.id !== rt.ownerOpenId) return next()
+  if (rt.bindOwner && rt.preferences?.enabled && !rt.preferences.chat && event.message.via === 'platform'
+    && !event.message.sender.self && event.message.chat.ref.type === 'direct' && event.message.sender.id === rt.ownerOpenId) {
+    await rt.bindOwner(event.message.chat.key)
+  }
   if (command === undefined || command.name !== 'im-reply' || !event.message.addressed) return next()
   const ownerChat = event.message.chat.key === rt.config.ownerChatKey
   const direct = event.message.chat.ref.type === 'direct'

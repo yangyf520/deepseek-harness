@@ -138,7 +138,7 @@ describe('Feishu account operations', () => {
   it('signs in through the authorization page and accepts a sign-in that leaves permissions ungranted', async () => {
     script[STATUS] = [CONNECTED]
     const signIn = Promise.withResolvers<ScriptedProcess>()
-    script['auth login --json'] = (process) => { signIn.resolve(process) }
+    script['auth login --scope contact:user.base:readonly --json'] = (process) => { signIn.resolve(process) }
 
     const id = start('sign-in')
     expect(account.snapshot().operation).toEqual({ id, kind: 'sign-in', phase: 'authorizing', cancellable: true })
@@ -152,17 +152,17 @@ describe('Feishu account operations', () => {
       account: { state: 'connected', appId: APP, userName: '张三' },
       result: { id, kind: 'sign-in', outcome: 'succeeded' },
     })
-    expect(commands()).toEqual(['auth login --json', STATUS])
+    expect(commands()).toEqual(['auth login --scope contact:user.base:readonly --json', STATUS])
   })
 
   it.each<[string, 'link-app' | 'sign-in', Record<string, CliReply[]>]>([
     ['a failed app setup', 'link-app', { 'config init --new': [{ exitCode: 1 }] }],
     ['an app setup that left no app', 'link-app', { [STATUS]: [NOT_CONFIGURED], 'config init --new': [{}] }],
-    ['a sign-in without completion', 'sign-in', { 'auth login --json': [{ stdout: LOGIN_LINK + '\n' }] }],
-    ['a failed sign-in', 'sign-in', { 'auth login --json': [{ stdout: login() + '\n', exitCode: 1 }] }],
-    ['a partial sign-in that reports no missing permission', 'sign-in', { 'auth login --json': [{ stdout: login() + '\n', exitCode: 3 }] }],
-    ['a different signed-in user', 'sign-in', { [STATUS]: [CONNECTED], 'auth login --json': [{ stdout: login([], 'ou_2') + '\n' }] }],
-    ['an unverified sign-in', 'sign-in', { [STATUS]: [SIGNED_OUT], 'auth login --json': [{ stdout: login() + '\n' }] }],
+    ['a sign-in without completion', 'sign-in', { 'auth login --scope contact:user.base:readonly --json': [{ stdout: LOGIN_LINK + '\n' }] }],
+    ['a failed sign-in', 'sign-in', { 'auth login --scope contact:user.base:readonly --json': [{ stdout: login() + '\n', exitCode: 1 }] }],
+    ['a partial sign-in that reports no missing permission', 'sign-in', { 'auth login --scope contact:user.base:readonly --json': [{ stdout: login() + '\n', exitCode: 3 }] }],
+    ['a different signed-in user', 'sign-in', { [STATUS]: [CONNECTED], 'auth login --scope contact:user.base:readonly --json': [{ stdout: login([], 'ou_2') + '\n' }] }],
+    ['an unverified sign-in', 'sign-in', { [STATUS]: [SIGNED_OUT], 'auth login --scope contact:user.base:readonly --json': [{ stdout: login() + '\n' }] }],
   ])('fails on %s', async (_name, kind, replies) => {
     Object.assign(script, replies)
     expect((await settled(start(kind))).result).toMatchObject({ kind, outcome: 'failed' })
@@ -206,9 +206,9 @@ describe('Feishu on the Plugins page', () => {
     await vi.waitFor(() => { expect(commands().at(-1)).toBe('config init --new') })
     await account.cancel(linking)
     expect(await finished(linking)).toMatchObject({ kind: 'link-app', outcome: 'cancelled' })
-    script['auth login --json'] = () => {}
+    script['auth login --scope contact:user.base:readonly --json'] = () => {}
     const signingIn = start('sign-in')
-    await vi.waitFor(() => { expect(commands().at(-1)).toBe('auth login --json') })
+    await vi.waitFor(() => { expect(commands().at(-1)).toBe('auth login --scope contact:user.base:readonly --json') })
     await account.cancel(signingIn)
     expect(await finished(signingIn)).toMatchObject({ kind: 'sign-in', outcome: 'cancelled' })
     expect(subprocess.processes.at(-1)?.terminated).toBe(true)

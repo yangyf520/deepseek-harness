@@ -33,6 +33,8 @@ export interface CliCommandResult {
 
 /** How long one command may run and who observes its output. */
 export interface CliRunOptions {
+  /** Secret input passed to the child without placing it in arguments or command diagnostics. */
+  readonly stdin?: string
   /** Whether the command waits for the user in a browser; it then gets a fixed 10-minute deadline instead of the command deadline. */
   readonly awaitsUser?: boolean
   /**
@@ -203,19 +205,19 @@ export class CliCommandExecutor {
     const timeoutMs = options.awaitsUser === true ? AUTHORIZATION_TIMEOUT_MS : this.options.commandTimeoutMs
     using limit = deadline(AbortSignal.any([upstream, this.lifetime.signal]), timeoutMs, TIMEOUT_CODE)
     try {
-      return await this.collect(args, limit.signal, options.onLine)
+      return await this.collect(args, limit.signal, options)
     } catch (error) {
       if (timeoutOf(limit.signal, TIMEOUT_CODE) === undefined) throw error
       throw new Error(`${this.commandLine(args)} timed out after ${String(timeoutMs)}ms`, { cause: error })
     }
   }
 
-  private async collect(args: readonly string[], signal: AbortSignal, onLine: CliRunOptions['onLine']): Promise<CliCommandResult> {
+  private async collect(args: readonly string[], signal: AbortSignal, { onLine, stdin }: CliRunOptions): Promise<CliCommandResult> {
     const executable = await this.subprocess.resolveExecutable(this.options.executable, undefined, signal)
     signal.throwIfAborted()
     const handle = this.subprocess.spawn({
       argv: [executable, ...args], cwd: homedir(),
-      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      stdio: { stdin: stdin === undefined ? 'ignore' : { data: stdin }, stdout: 'pipe', stderr: 'pipe' },
       graceMs: TERMINATE_GRACE_MS, signal,
     })
     const cut = new AbortController()

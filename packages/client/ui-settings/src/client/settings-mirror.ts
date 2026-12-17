@@ -10,6 +10,8 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 
 /** The full `settings.describe` answer the mirror serves. */
 export interface SettingsDescribeView {
+  /** The host withheld its settings from this user. */
+  restricted?: boolean
   /** Every namespace a live Host plugin registered, as the Host reported it. */
   namespaces: readonly SettingsNamespaceView[]
   /** Whether the settings provider accepts writes. */
@@ -170,7 +172,9 @@ export class SettingsDescribeMirror implements SettingsDescribeFace {
           const response = await this.ctx.remote.settings.describe()
           outcome = response.ok
             ? { view: response.value }
-            : { failure: response.error.message }
+            : response.error.code === 'settings/restricted'
+              ? { view: { restricted: true, writable: false, hasDocument: false, namespaces: [] } }
+              : { failure: response.error.message }
         } catch (error) {
           outcome = { failure: error instanceof Error ? error.message : String(error) }
         }

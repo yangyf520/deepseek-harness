@@ -1,10 +1,11 @@
 /** Exercise message identity and history parsing through the same CLI executor as account operations. */
 import { Context } from '@deepseek-ai/cordis'
-import { beforeEach, expect, it, onTestFinished } from 'vitest'
-import { createLarkHandle, type DmProvider } from '../src/messages.ts'
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest'
+import { createLarkHandle, type DmProvider, type LarkHandle } from '../src/messages.ts'
 import { ScriptedSubprocess } from './harness.ts'
 
 const signal = new AbortController().signal
+let handle: LarkHandle
 let provider: DmProvider
 let subprocess: ScriptedSubprocess
 
@@ -12,7 +13,7 @@ beforeEach(async () => {
   const ctx = new Context()
   await ctx.plugin(ScriptedSubprocess)
   subprocess = ctx.subprocess as ScriptedSubprocess
-  const handle = createLarkHandle(subprocess, ctx.logger, { binDir: undefined, commandTimeoutMs: 5000 })
+  handle = createLarkHandle(subprocess, ctx.logger, { binDir: undefined, commandTimeoutMs: 5000 })
   provider = handle.provider
   onTestFinished(async () => {
     await handle.dispose()
@@ -38,4 +39,182 @@ it('reads only the requested chat and keeps user text in the correct conversatio
   subprocess.respond = (process) => { process.reply({ stdout: JSON.stringify({ data: { messages: [message] } }) }) }
   expect(await provider.history('oc_a', 1, signal)).toMatchObject([{ text: '确认时间', senderId: 'ou_a' }])
   await expect(provider.history('oc_b', 1, signal)).rejects.toThrow('Invalid Feishu chat history')
+})
+
+it('reads only the published document revision and excludes comments', async () => {
+  const document = { document_id: 'docA', revision_id: 3, content: '正文', reference_map: { comments: 'private' } }
+  subprocess.respond = (process) => { process.reply({ stdout: JSON.stringify({ data: { document } }) }) }
+  expect(await handle.readSection('docA', 'heading', 3, signal)).toBe('正文')
+  expect(await handle.readSection('docA', 'heading', 2, signal)).toBeUndefined()
+  expect(await handle.readSection('docB', 'heading', 3, signal)).toBeUndefined()
+  expect(await handle.readSection('docA', '--help', 3, signal)).toBeUndefined()
+})
+
+it('never broadens an invalid space and returns only search hints', async () => {
+  let calls = 0
+  subprocess.respond = (process) => {
+    calls++
+    const results = [{ title_highlighted: '<h>激活</h>', summary_highlighted: '检查<hb>时间</hb>', token: 'hidden' }]
+    process.reply({ stdout: JSON.stringify({ data: { results } }) })
+  }
+  expect(await handle.searchSpace('', '激活', signal)).toEqual([])
+  expect(await handle.searchSpace('a,b', '激活', signal)).toEqual([])
+  expect(await handle.searchSpace('a', 'x'.repeat(31), signal)).toEqual([])
+  expect(calls).toBe(0)
+  expect(await handle.searchSpace('space_1', '激活', signal)).toEqual([{ title: '激活', summary: '检查时间' }])
+})
+
+it('pins authorization and contact search to one app and profile and exposes only trusted device URLs', async () => {
+  const ctx = new Context()
+  const account = createLarkHandle(subprocess, ctx.logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' },
+  })
+  onTestFinished(async () => { await account.dispose(); await ctx.fiber.dispose() })
+  const offers: string[] = []
+  const user = { available: true, status: 'ready', verified: true, openId: 'ou_me', scope: '' }
+  const link = 'https://accounts.feishu.cn/device'
+  subprocess.respond = (process) => {
+    const args = process.spec.argv.slice(1)
+    expect(args.slice(-2)).toEqual(['--profile', 'ou_me'])
+    const events = [
+      { event: 'device_authorization', verification_uri_complete: 'https://feishu.cn.example.org/' },
+      { event: 'device_authorization', verification_uri_complete: link },
+      { event: 'authorization_complete', user_open_id: 'ou_me', missing: [] },
+    ]
+    if (args[1] === 'login') process.reply({ stdout: events.map(event => JSON.stringify(event)).join('\n') + '\n' })
+    else if (args[1] === 'status') process.reply({ stdout: JSON.stringify({ appId: 'cli_app', identities: { user } }) })
+    else process.reply({ stdout: JSON.stringify({ data: { users: [{ open_id: 'ou_a', localized_name: '甲', email: 'private' }] } }) })
+  }
+  await account.login((url) => { offers.push(url) }, signal)
+  expect(offers).toEqual([link])
+  user.scope = 'search:message im:message.p2p_msg:get_as_user im:message.send_as_user'
+  expect(await account.contacts('甲', signal)).toEqual([{ openId: 'ou_a', name: '甲' }])
+  expect(await account.provider.authStatus(signal)).toMatchObject({ connected: true })
+  user.openId = 'ou_another'
+  expect(await account.provider.authStatus(signal)).toMatchObject({ connected: false })
+  await account.logout(signal)
+})
+
+it('reuses verified grants after CLI refresh and rejects a changed app, tenant, user or scope', async () => {
+  const ctx = new Context()
+  const account = createLarkHandle(subprocess, ctx.logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' }, tenant: () => 'tenant_a',
+  })
+  onTestFinished(async () => { await account.dispose(); await ctx.fiber.dispose() })
+  let appId = 'cli_app'
+  let tenant = 'tenant_a'
+  const user = { openId: 'ou_me', available: true, verified: true, status: 'needs_refresh', scope: 'docx:document:readonly search:docs:read' }
+  const requested: string[] = []
+  subprocess.respond = (child) => {
+    const args = child.spec.argv.slice(1)
+    expect(args.slice(-2)).toEqual(['--profile', 'ou_me'])
+    if (args[1] === 'status') {
+      if (args.includes('--verify') && user.verified) user.status = 'ready'
+      child.reply({ stdout: JSON.stringify({ appId, identities: { user } }) })
+    } else if (args[1] === 'login') {
+      requested.push(String(args[3]))
+      child.reply({ stdout: '{"event":"authorization_complete","user_open_id":"ou_me","missing":[]}\n' })
+    } else {
+      expect(args[2]).toBe('/open-apis/authen/v1/user_info')
+      child.reply({ stdout: JSON.stringify({ data: { open_id: 'ou_me', tenant_key: tenant } }) })
+    }
+  }
+  await account.login(vi.fn(), signal, 'documents')
+  expect(requested).toEqual([])
+  expect(user.status).toBe('ready')
+  expect(await account.provider.authStatus(signal)).toMatchObject({ connected: false })
+  await account.login(vi.fn(), signal, 'replies')
+  expect(requested[0]).toContain('im:message.send_as_user')
+  expect(requested[0]).toContain('docx:document:readonly')
+  const check = () => account.provider.authStatus(signal, 'documents')
+  tenant = 'tenant_b'
+  expect(await check()).toMatchObject({ connected: false })
+  tenant = 'tenant_a'
+  appId = 'cli_other'
+  expect(await check()).toMatchObject({ connected: false })
+  appId = 'cli_app'
+  user.openId = 'ou_other'
+  expect(await check()).toMatchObject({ connected: false })
+  user.openId = 'ou_me'
+  user.verified = false
+  expect(await check()).toMatchObject({ connected: false })
+  user.verified = true
+  user.scope = ''
+  expect(await check()).toMatchObject({ connected: false })
+  await account.login(vi.fn(), signal, 'documents')
+  expect(requested[1]).toBe('docx:document:readonly search:docs:read')
+})
+
+it('initializes only missing profiles over stdin and refuses a conflicting application', async () => {
+  vi.stubEnv('DSH_FEISHU_APP_ID', 'cli_app')
+  vi.stubEnv('DSH_FEISHU_APP_SECRET', 'fixture-secret')
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const ctx = new Context()
+  const account = createLarkHandle(subprocess, ctx.logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' },
+  })
+  onTestFinished(async () => { await account.dispose(); await ctx.fiber.dispose() })
+  let initialized = 0
+  subprocess.respond = (child) => {
+    const args = child.spec.argv.slice(1)
+    expect(args.join(' ')).not.toContain('fixture-secret')
+    if (args[1] === 'status') {
+      if (initialized) child.reply({ stdout: '{"appId":"cli_wrong"}' })
+      else child.reply({ exitCode: 3, stderr: '{"ok":false,"error":{"subtype":"not_configured"}}' })
+    } else if (args[1] === 'init') {
+      expect(args).toEqual(['config', 'init', '--name', 'ou_me', '--app-id', 'cli_app', '--app-secret-stdin'])
+      expect(child.spec.stdio.stdin).toEqual({ data: 'fixture-secret' })
+      initialized++
+      child.reply({})
+    } else child.reply({ stdout: '{"event":"authorization_complete","user_open_id":"ou_me","missing":[]}\n' })
+  }
+  await account.login(vi.fn(), signal)
+  await expect(account.login(vi.fn(), signal)).rejects.toThrow('application mismatch')
+  expect(initialized).toBe(1)
+})
+
+it.each([
+  ['ou_me', 'contact:user:search', 'optional', false],
+  ['ou_me', 'im:message.send_as_user', 'required', true],
+  ['ou_other', 'contact:user:search', 'account', true],
+  ['ou_me', 'im:chat:update', undefined, false],
+] as const)('handles partial login for %s without %s', async (owner, scope, reason, revoke) => {
+  const ctx = new Context()
+  const account = createLarkHandle(subprocess, ctx.logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' },
+  })
+  onTestFinished(async () => { await account.dispose(); await ctx.fiber.dispose() })
+  let revoked = false
+  subprocess.respond = (child) => {
+    const args = child.spec.argv.slice(1)
+    if (args[1] === 'status') child.reply({ stdout: '{"appId":"cli_app"}' })
+    else if (args[1] === 'logout') { revoked = true; child.reply({}) }
+    else {
+      expect(args[2]).toBe('--scope')
+      expect(args[3]).toContain('im:message.p2p_msg:get_as_user')
+      expect(args[3]).not.toMatch(/chat:update|docx:|group_msg/)
+      const event = { event: 'authorization_complete', user_open_id: owner, missing: [scope, 'untrusted'] }
+      child.reply({ exitCode: 3, stdout: JSON.stringify(event) + '\n' })
+    }
+  }
+  expect(await account.login(vi.fn(), signal)).toEqual(reason ? { reason, missing: reason === 'account' ? [] : [scope] } : undefined)
+  expect(revoked).toBe(revoke)
+})
+
+it('resolves an approval chat only for the exact bot and owner pair', async () => {
+  const ctx = new Context()
+  const account = createLarkHandle(subprocess, ctx.logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' },
+  })
+  onTestFinished(async () => { await account.dispose(); await ctx.fiber.dispose() })
+  const pair = { chatter_id1: 'ou_bot', chatter_id2: 'ou_me', chat_id: 'oc_direct' }
+  subprocess.respond = (child) => {
+    expect(child.spec.argv.slice(1, 6)).toEqual(['api', 'POST', '/open-apis/im/v1/chat_p2p/batch_query', '--as', 'bot'])
+    expect(child.spec.argv.slice(-2)).toEqual(['--profile', 'ou_me'])
+    child.reply({ stdout: JSON.stringify({ data: { p2p_chats: [pair] } }) })
+  }
+  expect(await account.approvalChat('ou_bot', signal)).toBe('oc_direct')
+  expect(await account.approvalChat('ou_wrong', signal)).toBeUndefined()
+  pair.chatter_id2 = 'ou_other'
+  expect(await account.approvalChat('ou_bot', signal)).toBeUndefined()
 })

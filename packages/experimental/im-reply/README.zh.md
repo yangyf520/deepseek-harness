@@ -11,6 +11,12 @@ kind: "package-reference"
 
 每位白名单同事的飞书私聊由独立会话处理。Agent 可以安静结束、提醒主人决策，或提交草稿。只有主人确认原文后才以本人身份发出。主人在机器人私聊中用 `/im-reply` 管理授权。私信正文会进入配置的模型提供方。
 
+配置 `webOwners` 的多租户 Web 在默认个人会话提供只读工具。`knowledge_search` 和 `knowledge_read` 使用已发布版本，共享空间摘要仅供定位。`feishu_docs_search` 和 `feishu_docs_read` 使用当前成员的独立配置和已有飞书权限，不使用宿主登录。应用、账号和个人工作区须匹配。实时文档不会自动发布，也不提供给私信拟稿。文档正文会进入模型请求和会话日志。
+
+已发布的本地 Wiki 无需飞书授权。在个人设置中分别授权文档和私信代答。CLI 负责刷新，复用前核验应用、组织、Open ID 和权限。需要确认时打开设备授权页。解除授权会清除两项功能的本地凭据；退出网页不会停止后台代答。
+
+两种正文结果均标明来源和版本。`nextOffset` 非空时，可将该值作为 `offset` 续读。仅在同一文档内比较版本号。
+
 ## 目录
 
 - [使用方式](#use-this-package)
@@ -66,7 +72,7 @@ kind: "package-reference"
 | `commandTimeoutMs` | `30000` | 单次 lark-cli 命令的截止时间 |
 | `larkBinDir` | connector `bin` | lark-cli 不是连接器托管可执行文件时的覆盖路径 |
 
-生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-im-reply)是全部可接受字段的完整来源。
+[插件配置定义](src/runtime.ts)列出全部可接受字段。
 
 ### 主人命令
 

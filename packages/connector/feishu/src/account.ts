@@ -7,8 +7,10 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { parseJson } from './cli.ts'
 import type { FeishuAccountState, FeishuAppId, FeishuCommand, FeishuOperationKind, FeishuPhase } from './types.ts'
 
-const NotConfigured = z.object({ ok: z.literal(false), error: z.object({ subtype: z.literal('not_configured') }) })
+/** Only an explicit missing configuration permits automatic setup. */
+export const NotConfigured = z.object({ ok: z.literal(false), error: z.object({ subtype: z.literal('not_configured') }) })
 const User = z.object({
+  scope: z.string().optional(),
   status: z.string(),
   available: z.boolean(),
   verified: z.boolean().optional(),
@@ -76,22 +78,8 @@ async function linkApp(control: Control, signal: AbortSignal): Promise<void> {
 /** Sign the configured app's user in, then confirm the CLI's default account is that user. */
 async function signIn(control: Control, signal: AbortSignal): Promise<void> {
   control.stage('authorizing')
-  let complete: z.infer<typeof LoginComplete> | undefined
-  const login = await control.run('auth-login', ['auth', 'login', '--json'], signal, {
-    awaitsUser: true,
-    onLine: (stream, line) => {
-      if (stream !== 'stdout' || !line.startsWith('{')) return
-      const event: unknown = JSON.parse(line)
-      const link = LoginLink.safeParse(event)
-      if (link.success) control.offer(link.data.verification_uri_complete)
-      const done = LoginComplete.safeParse(event)
-      if (done.success) complete = done.data
-    },
-  })
-  // Exit code 3 reports a sign-in that completed without every requested permission.
-  if (complete === undefined || (login.exitCode !== 0 && !(login.exitCode === 3 && complete.missing.length > 0))) {
-    throw new Error('feishu: auth login did not complete')
-  }
+  const complete = await deviceLogin(options => control.run('auth-login', ['auth', 'login', '--scope', 'contact:user.base:readonly', '--json'], signal, options),
+    link => control.offer(link))
   control.stage('verifying')
   const found = await check(control, signal)
   if (found.account.state !== 'connected' || found.openId !== complete.user_open_id) throw new Error('feishu: sign-in did not verify')
@@ -117,4 +105,33 @@ async function check(control: Control, signal: AbortSignal): Promise<Check> {
 function record(control: Control, account: FeishuAccountState, openId?: string): Check {
   control.publish(account)
   return { account, openId }
+}
+
+/**
+ * Decode the CLI device flow without exposing tokens or raw output.
+ * @param run - scoped login command.
+ * @param offer - verification link recipient.
+ * @returns the completed identity and denied scopes.
+ */
+export async function deviceLogin(
+  run: (options: NonNullable<Parameters<Control['run']>[3]>) => ReturnType<Control['run']>,
+  offer: (url: string) => void,
+): Promise<z.infer<typeof LoginComplete>> {
+  let complete: z.infer<typeof LoginComplete> | undefined
+  const login = await run({
+    awaitsUser: true,
+    onLine: (stream, line) => {
+      if (stream !== 'stdout' || !line.startsWith('{')) return
+      const event: unknown = JSON.parse(line)
+      const link = LoginLink.safeParse(event)
+      if (link.success) offer(link.data.verification_uri_complete)
+      const done = LoginComplete.safeParse(event)
+      if (done.success) complete = done.data
+    },
+  })
+  // Exit code 3 reports a sign-in that completed without every requested permission.
+  if (complete === undefined || (login.exitCode !== 0 && !(login.exitCode === 3 && complete.missing.length > 0))) {
+    throw new Error('feishu: auth login did not complete')
+  }
+  return complete
 }

@@ -369,6 +369,17 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
       .finally(() => { setDeleting(false) })
   }, [controller, deleteTarget, deleting, operations])
 
+  if (state.sharedModel) {
+    return (
+      <div className={styles['section']}>
+        <h2 className={styles['title']}>{t('title')}</h2>
+        <p className={styles['intro']}>{t('provider')} · {state.sharedModel.provider}</p>
+        <p className={styles['intro']}>{t('model')} · {state.sharedModel.model}</p>
+        <p className={styles['notice']}>{t('readOnly')}</p>
+      </div>
+    )
+  }
+
   // The saved provider as the directory currently names it. The route id is
   // what the apply cannot change, so it is what the notice is keyed by; a row
   // the same apply removed keeps the captured identity, since nothing newer

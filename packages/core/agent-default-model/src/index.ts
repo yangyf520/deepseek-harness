@@ -18,6 +18,11 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Default model selection for Agents created without an explicit model. */
     agentDefaultModel: AgentDefaultModelConfig
+    /** A scoped host owns preference writes even when no personal selection exists. */
+    modelPreferences: {
+      current(): { provider: string; model: string; reasoningEffort?: string } | undefined
+      save(next: ModelSelection): void
+    }
   }
 }
 
@@ -66,6 +71,8 @@ export class AgentDefaultModelConfig extends Service {
    * @returns a detached provider, model, and optional reasoning selection.
    */
   currentSelection(): ModelSelection {
+    const personal = this.ctx.get('modelPreferences')?.current()
+    if (personal) return selection(personal)
     const reasoningEffort = this.config.reasoningEffort.get()
     return selection({
       provider: this.config.provider.get(), model: this.config.model.get(),
@@ -81,6 +88,11 @@ export class AgentDefaultModelConfig extends Service {
    * @returns fulfillment after the optional profile write settles.
    */
   async saveSelection(next: ModelSelection): Promise<void> {
+    const preferences = this.ctx.get('modelPreferences')
+    if (preferences) {
+      preferences.save(next)
+      return
+    }
     const entry = this.ownerContext.fiber.entry
     if (entry === undefined) return
     const editor = this.ctx.get('configEditor')

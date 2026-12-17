@@ -617,6 +617,7 @@ describe('UiWorkspaceService', () => {
     })
     const staleReconcile = b.sessions.list.listenersSnapshot()[0]!
     b.sessions.list.set(sessionState())
+    await vi.waitFor(() => { expect(b.sessions.create).toHaveBeenCalled() })
     await b.ctx.fiber.dispose()
     staleReconcile()
     created.reject(new Error('late failure'))

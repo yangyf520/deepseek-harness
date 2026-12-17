@@ -100,6 +100,16 @@ function deliver(bot: FakeAdapter, eventId: string, message: InboundMessage): Pr
 const CHAT = ImChatKey('fake:bot', 'chat')
 
 describe('ImIntake admission', () => {
+  it('admits only a matching writable direct chat without creating a message', async () => {
+    const source = { id: 'owner', bot: 'fake:bot', users: ['owner'], chats: ['chat'], writable: true, store: 'all' as const }
+    const { intake, store, dispatched } = await boot({ config: { sources: [source] } })
+    expect(await intake.admitDirect('fake:bot', 'other', 'chat')).toBeUndefined()
+    expect(await intake.admitDirect('fake:bot', 'owner', 'other')).toBeUndefined()
+    expect(await intake.admitDirect('fake:bot', 'owner', 'chat')).toBe(CHAT)
+    expect(store.chat(CHAT)?.ref.type).toBe('direct')
+    expect(dispatched).toHaveLength(0)
+  })
+
   it('stores an admitted message and dispatches it once through im/message', async () => {
     const { ctx, bot, store, intake, dispatched } = await boot()
     const stored: ImMessage[] = []
@@ -214,7 +224,6 @@ describe('ImIntake admission', () => {
     bot.getMessage = async () => {
       calls += 1
       if (calls === 1) throw new Error('the platform is gone')
-      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- non-Error rejection exercises String(error).
       return Promise.reject('raw reread failure')
     }
     const card = h('message', h('raw', { platform: 'lark', type: 'interactive', data: {} }, h.text('[image]')))
@@ -243,7 +252,6 @@ describe('ImIntake admission', () => {
     bot.getMessage = async (_chat, id) => {
       if (id === 'q-remote') return inbound({ id, content: h('message', h.text('remote original')) })
       if (id === 'q-error') throw new Error('quote vanished')
-      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- non-Error rejection exercises String(error).
       return Promise.reject('raw quote failure')
     }
     await deliver(bot, 'evt-remote', inbound({ id: 'm-remote', quote: { id: 'q-remote' } }))

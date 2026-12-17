@@ -47,7 +47,12 @@ export class WelcomeNoticeStore {
   private saving = false
   private following: (() => void) | undefined
 
-  constructor(private readonly scope: ConfigForm<WelcomeSection>) {}
+  private dismissed = false
+
+  constructor(
+    private readonly scope: ConfigForm<WelcomeSection>,
+    private readonly restricted: () => boolean = () => false,
+  ) {}
 
   /**
    * Begin following the bound scope (idempotent) and publish its current answer.
@@ -63,9 +68,14 @@ export class WelcomeNoticeStore {
    * Persist this copy version through the scope. Success is judged against the
    * state the write left behind, so a refused or failed write reports false
    * after its recovery read settles.
-   * @returns true when the Host holds the acknowledgement.
+   * @returns true after persistence or local dismissal for a restricted member.
    */
   async acknowledge(): Promise<boolean> {
+    if (this.restricted()) {
+      this.dismissed = true
+      this.derive()
+      return true
+    }
     this.saving = true
     this.store.update((state) => { state.status = 'saving'; state.error = null })
     try {
@@ -92,6 +102,10 @@ export class WelcomeNoticeStore {
 
   private derive(): void {
     if (this.saving) return
+    if (this.restricted()) {
+      this.store.set({ status: 'ready', acknowledged: this.dismissed, error: null })
+      return
+    }
     const scope = this.scope.getSnapshot()
     switch (scope.status) {
       case 'loading':

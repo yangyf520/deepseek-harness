@@ -11,6 +11,8 @@ import type { LlmModelBadge } from '@deepseek-ai/dsh-llm/types'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
+    /** The caller may use shared services but cannot inspect host configuration. */
+    'settings/restricted': Record<string, never>
     /**
      * Every seam refusal that is not a stale write: an unregistered or malformed
      * namespace, a read-only provider, schema validation, storage.
