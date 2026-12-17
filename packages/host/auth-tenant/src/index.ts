@@ -6,6 +6,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
@@ -33,6 +34,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import { RemoteError, type PrincipalMap } from '@deepseek-ai/dsh-typert-protocol'
 import { ALL_ENDPOINTS, ALL_EVENTS, ALL_RESOURCES, type RemoteAccessCondition } from '@deepseek-ai/dsh-api-remote-access'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-api-settings-controller/types'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller'
 import { SandboxedFileSystem, type Config as FsSandboxConfig } from '@deepseek-ai/dsh-fs-sandbox'
 import BrowseDirectoryPicker, { fullyQualified } from '@deepseek-ai/dsh-host-directory-picker-browse'
@@ -463,7 +465,7 @@ function installShareTools(ctx: Context): void {
   ctx.inject(['tools', 'workspaceRegistry'], (sctx) => {
     sctx.tools.register(defineTool({
       name: 'share_request',
-      description: 'Publish one of the user\'s own directories as a shared space, effective immediately (no approval step). Look at the directory content first and derive a content-specific name for "name" — generic names such as "workspace" are rejected. The shared space is created under the shared directory with a `work` area and registered so the chosen people see it; each member\'s uploads and outputs go to their own `work/<their-name>` subdirectory, kept apart from other content types. Directories containing a .wiki knowledge base cannot be shared wholesale. Set "members" to specific tenant names to share with only those people; leave it empty to share with everyone. "mode" is read-only (others only view files) or read-write (others can also create sessions and modify files, while a .wiki knowledge base inside the space stays editable only by its owner and listed administrators).',
+      description: 'Publish one of the user\'s own directories as a shared space, effective immediately (no approval step). Look at the directory content first and derive a content-specific name for "name" — generic names such as "workspace" are rejected. The shared space is created under the shared directory with a `work` area and registered so the chosen people see it; each member\'s uploads and outputs go to their own `work/<their-name>` subdirectory, kept apart from other content types. Directories containing a .wiki knowledge base cannot be shared wholesale. Set "members" to specific tenant names to share with only those people; leave it empty to share with everyone. "mode" is read-only (members can create shared sessions and read files) or read-write (members can also modify files, while a .wiki knowledge base inside the space stays editable only by its owner and listed administrators).',
       parameters: {
         space: {
           type: 'string',
@@ -479,7 +481,7 @@ function installShareTools(ctx: Context): void {
           type: 'string',
           required: true,
           enum: ['read-only', 'read-write'] as const,
-          description: 'Access level for non-owner members: "read-only" means others can only view files; "read-write" means others can also create sessions and modify files in this shared space. A .wiki knowledge base stays editable by you and listed administrators either way.',
+          description: 'Access level for non-owner members: both modes allow shared sessions. "read-only" allows viewing files; "read-write" also allows modifying files in this shared space. A .wiki knowledge base stays editable by you and listed administrators either way.',
         },
         members: {
           type: 'array',
@@ -591,7 +593,6 @@ function installShareTools(ctx: Context): void {
         schema: SHARE_SCHEMA,
         render: renderShare,
       },
-      // oxlint-disable-next-line typescript/require-await -- the tool execute contract returns a promise
       async execute(_args, exec) {
         const subject = requireSubject('share_list', exec)
         const approved = shareEntries().filter(entry => entry.status === 'approved')
@@ -722,6 +723,17 @@ export function access(path: string, subject: SpaceSubject): Access {
   }
   if (isWithin(path, skillsRoot())) return 'read'
   return 'deny'
+}
+
+/**
+ * A registered shared root hosts conversations even when its files are read-only.
+ * @param path - resolved directory from the Workspace registry.
+ * @param subject - current caller and approved shares.
+ * @returns whether the caller can attach a new Session to this Workspace.
+ */
+export function canStartWorkspaceSession(path: string, subject: SpaceSubject): boolean {
+  const permission = access(path, subject)
+  return permission === 'write' || (permission === 'read' && segmentsUnder(subject.sharedRoot, path)?.length === 1)
 }
 
 /** Project a live tenant context onto the inputs {@link access} consumes. */
@@ -1001,9 +1013,14 @@ function claimsFile(): string {
 
 /** One tenant directory name bound to the provider identity that claimed it. */
 interface TenantClaim {
+  readonly appId?: string
+  readonly tenantKey?: string
+  readonly selection?: ReturnType<Context['modelPreferences']['current']>
   readonly name: string
   readonly provider: string
   readonly userId: string
+  /** Directory metadata, not a key for claiming another account's files. */
+  readonly employeeId?: string
 }
 
 /** Structural check for one claim read back from disk. */
@@ -1012,6 +1029,9 @@ function isTenantClaim(value: unknown): value is TenantClaim {
   const entry = value as Record<string, unknown>
   return typeof entry.name === 'string' && typeof entry.provider === 'string'
     && typeof entry.userId === 'string'
+    && ((entry.appId === undefined && entry.tenantKey === undefined)
+      || (typeof entry.appId === 'string' && !!entry.appId && typeof entry.tenantKey === 'string' && !!entry.tenantKey))
+    && (entry.employeeId === undefined || typeof entry.employeeId === 'string')
 }
 
 /**
@@ -1038,11 +1058,13 @@ function claimLookup(): Map<string, TenantClaim> {
   const loaded = new Map<string, TenantClaim>()
   try {
     const parsed: unknown = JSON.parse(readFileSync(claimsFile(), 'utf8'))
-    for (const entry of Array.isArray(parsed) ? parsed.filter(isTenantClaim) : []) {
+    if (!Array.isArray(parsed) || !parsed.every(isTenantClaim)) throw new Error('Invalid tenant directory records')
+    for (const entry of parsed) {
+      if (loaded.has(claimKey(entry.name))) throw new Error('Duplicate tenant directory records')
       loaded.set(claimKey(entry.name), entry)
     }
-  } catch {
-    // A missing (first run) or unreadable record file means no name is claimed yet.
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
   }
   claimIndex = loaded
   return loaded
@@ -1054,11 +1076,39 @@ function claimLookup(): Map<string, TenantClaim> {
  * @param user - identity that owns it.
  */
 function recordClaim(name: string, user: GateIdentity): void {
-  const claims = claimLookup()
-  claims.set(claimKey(name), { name, provider: user.provider, userId: user.userId })
+  const employeeId = user.employeeId?.trim()
+  persistClaim({ ...claimLookup().get(claimKey(name)), name, provider: user.provider, userId: user.userId,
+    ...(user.appId && user.tenantKey ? { appId: user.appId, tenantKey: user.tenantKey } : {}), ...(employeeId ? { employeeId } : {}) })
+}
+
+function persistClaim(claim: TenantClaim): void {
+  const claims = new Map(claimLookup())
+  claims.set(claimKey(claim.name), claim)
   const file = claimsFile()
   writeFileSync(`${file}.tmp`, JSON.stringify([...claims.values()], null, 2), { mode: 0o600 })
   renameSync(`${file}.tmp`, file)
+  claimIndex = claims
+}
+
+function personalClaim(): TenantClaim | undefined {
+  const tenant = currentTenant()
+  if (!tenant) return undefined
+  const claim = claimLookup().get(claimKey(tenant.tenantId))
+  return claim?.provider === tenant.user.provider && claim.userId === tenant.user.userId ? claim : undefined
+}
+
+const modelPreferences: Context['modelPreferences'] = {
+  current() {
+    const route = personalClaim()?.selection
+    if (route && typeof route.provider === 'string' && route.provider && typeof route.model === 'string' && route.model
+      && (route.reasoningEffort === undefined || typeof route.reasoningEffort === 'string')) return route
+    return undefined
+  },
+  save({ provider, model, reasoningEffort }) {
+    const claim = personalClaim()
+    if (!claim) throw new RemoteError('gateway/bad-request', 'A verified tenant is required to save a model.', {})
+    persistClaim({ ...claim, selection: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } })
+  },
 }
 
 /**
@@ -1090,13 +1140,16 @@ function tenantIdOf(user: GateIdentity): string | undefined {
     return name
   }
   const claims = claimLookup()
-  const held = [...claims.values()].find(
-    claim => claim.provider === user.provider && claim.userId === user.userId,
-  )
-  if (held !== undefined) return held.name
-  const own = segment(user.englishName) ?? segment(user.userId)
+  const english = segment(user.englishName)
+  const reuse = [...claims.values()].find(claim => claim.provider === user.provider && claim.userId === user.userId
+    && (!claim.appId || claim.appId === user.appId) && (!claim.tenantKey || claim.tenantKey === user.tenantKey))
+  if (reuse !== undefined) {
+    if (user.appId && !reuse.appId) recordClaim(reuse.name, user)
+    return reuse.name
+  }
+  const own = english ?? segment(user.userId)
   for (const candidate of [own, segment(user.userId), reservedSegment(user)]) {
-    if (candidate === undefined || claims.has(claimKey(candidate))) continue
+    if (candidate === undefined || claims.has(claimKey(candidate)) || existsSync(tenantUserRoot(candidate))) continue
     recordClaim(candidate, user)
     return candidate
   }
@@ -1110,7 +1163,11 @@ function tenantIdOf(user: GateIdentity): string | undefined {
  */
 function contextOf(user: GateIdentity): TenantContext | undefined {
   const tenantId = tenantIdOf(user)
-  if (tenantId === undefined) return undefined
+  return tenantId === undefined ? undefined : claimedContext(tenantId, user)
+}
+
+/** Build the same access scope for a request or a previously verified directory claim. */
+function claimedContext(tenantId: string, user: GateIdentity): TenantContext {
   return {
     tenantId,
     userRoot: ensureTenantRoot(tenantId),
@@ -1731,9 +1788,8 @@ export class TenantFileSystem extends SandboxedFileSystem {
       return
     }
     // As with the read fence, an unattributable call may not mutate a tenant's
-    // files or another member's working area: the caller behind a lost context is
-    // unknown, not trusted.
-    if (tenantOwnerOf(key) !== undefined || workAreaOwner(key) !== undefined) {
+    // files or shared content without the caller’s current permissions.
+    if (tenantOwnerOf(key) !== undefined || isWithin(key, sharedDir())) {
       throw new FsError(`cannot write "${key}": no tenant context on this call`, 'FS_SANDBOX_DENIED')
     }
   }
@@ -1953,7 +2009,30 @@ export const inject = ['authIdentity', 'systemPrompt']
  * - Guards tool execution by role and escaping path arguments
  */
 export function apply(ctx: Context, config: Config): void {
+  ctx.provide('modelPreferences', modelPreferences)
   const scope = new AuthTenantScope(ctx)
+  const gate = ctx.authIdentity
+  if (gate) ctx.effect(() => {
+    gate.claimSignedUser = (user) => { contextOf(user) }
+    gate.claimedTenant = (provider, app, owner) => {
+      const matches = [...claimLookup().values()].filter(item => item.provider === provider && item.userId === owner)
+      return matches.length === 1 && matches[0]?.appId === app ? matches[0].tenantKey : undefined
+    }
+    gate.claimedRoot = (provider, userId, onClaim) => {
+      const claim = [...claimLookup().values()].find(item => item.provider === provider && item.userId === userId)
+      if (!claim || !TENANT_SEGMENT.test(claim.name) || claim.name === '.' || claim.name === '..') return undefined
+      if (!onClaim) return ensureTenantRoot(claim.name)
+      const context = claimedContext(claim.name, { provider, userId, role: 'member' })
+      tenantAls.run(context, onClaim, context.userRoot)
+      return context.userRoot
+    }
+    gate.replyUser = (cwd) => {
+      const tenant = currentTenant()
+      if (!tenant || !isWithin(resolve(cwd), tenant.userRoot)) return undefined
+      return tenant.user
+    }
+    return () => { delete gate.claimedRoot; delete gate.replyUser; delete gate.claimedTenant; delete gate.claimSignedUser }
+  }, 'auth-tenant.claimedRoot()')
 
   // The stream carrier is what makes a Peer speak for one member: it answers the
   // approval and question waterfalls, so it has to name the tenant whose Sessions
@@ -2032,26 +2111,21 @@ export function apply(ctx: Context, config: Config): void {
       const namespace = slash === -1 ? call.endpoint : call.endpoint.slice(0, slash)
       const subject = subjectOf(tenant)
       if (HOST_WIDE_NAMESPACES.has(namespace) && !HOST_WIDE_READ_ENDPOINTS.has(call.endpoint) && !subject.admin) {
+        if (call.endpoint === 'settings/describe') {
+          throw new RemoteError('settings/restricted', 'Only administrators can read host settings.', {})
+        }
         throw new RemoteError('gateway/bad-request', 'This action is restricted to administrators.', {})
       }
       if (call.endpoint === 'session/create') {
-        // A Session runs with its `cwd` as the write-containment root, so admission
-        // asks the write level {@link access} grants rather than mere visibility:
-        // a read-only shared space or the skills tree must not become a Session's
-        // writable workspace. A cwd inside no tenant of the caller's spaces is
-        // likewise refused — it would be invisible in the creator's own list.
+        // A raw cwd does not identify a registered shared Workspace.
         const cwd = requestedCwd(call.args)
         if (cwd !== undefined && access(resolve(cwd), subject) !== 'write') {
           throw new RemoteError('gateway/bad-request', `Working directory "${cwd}" is outside your tenant space.`, {})
         }
-        // Joining a Workspace resolves its directory in the controller, so the same
-        // write level applies there: naming a read-only shared Workspace would
-        // otherwise make it the Session's write-containment root while the caller
-        // may only read it.
         const workspaceId = requestedWorkspaceId(call.args)
         const workspacePath = workspaceId === undefined ? undefined : workspacePathOf(ctx, workspaceId)
-        if (workspacePath !== undefined && access(resolve(workspacePath), subject) !== 'write') {
-          throw new RemoteError('gateway/bad-request', `Workspace directory "${workspacePath}" is outside your writable tenant space.`, {})
+        if (workspacePath !== undefined && !canStartWorkspaceSession(resolve(workspacePath), subject)) {
+          throw new RemoteError('gateway/bad-request', `Workspace directory "${workspacePath}" is not available for session creation.`, {})
         }
       }
       if (call.endpoint === 'workspace/create') {

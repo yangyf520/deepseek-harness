@@ -50,6 +50,7 @@
       // these hand-written aliases are the only source-level resolution they get.
       "@deepseek-ai/dsh-im-session-commands": ["./packages/experimental/im-session-commands/src/index.ts"],
       "@deepseek-ai/dsh-im-session-commands/src/*": ["./packages/experimental/im-session-commands/src/*"],
+      "@deepseek-ai/dsh-im-reply/knowledge": ["./packages/experimental/im-reply/src/knowledge.ts"],
       "@deepseek-ai/dsh-im-reply/tools": ["./packages/experimental/im-reply/src/tools.ts"],
       "@deepseek-ai/cordis-plugin-im-core": ["./vendor/im/core/src/index.ts"],
       "@deepseek-ai/cordis-plugin-im-core/src/*": ["./vendor/im/core/src/*"],
@@ -565,7 +566,6 @@
       "@deepseek-ai/dsh-deliverable-file-references": ["./packages/deliverables/deliverable-file-references/src"],
       "@deepseek-ai/dsh-deque": ["./packages/util/deque/src"],
       "@deepseek-ai/dsh-dingtalk": ["./packages/connector/dingtalk/src"],
-      "@deepseek-ai/dsh-im-reply": ["./packages/experimental/im-reply/src"],
       "@deepseek-ai/dsh-environment": ["./packages/experimental/environment/src"],
       "@deepseek-ai/dsh-environment-local": ["./packages/experimental/environment-local/src"],
       "@deepseek-ai/dsh-environment-ssh": ["./packages/experimental/environment-ssh/src"],
@@ -590,6 +590,7 @@
       "@deepseek-ai/dsh-hooks-claude-code": ["./packages/experimental/hooks-claude-code/src"],
       "@deepseek-ai/dsh-hooks-codex": ["./packages/experimental/hooks-codex/src"],
       "@deepseek-ai/dsh-http-proxy": ["./packages/util/http-proxy/src"],
+      "@deepseek-ai/dsh-im-reply": ["./packages/experimental/im-reply/src"],
       "@deepseek-ai/dsh-jobs": ["./packages/jobs/jobs/src"],
       "@deepseek-ai/dsh-jobs-local": ["./packages/jobs/jobs-local/src"],
       "@deepseek-ai/dsh-launch-environment": ["./packages/util/launch-environment/src"],

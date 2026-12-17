@@ -18,6 +18,8 @@
 
 ## 3. 架构设计
 
+飞书登录只申请 `contact:user.base:readonly`。回调须在发起浏览器内完成，使用同一主机名；新登录会替代该浏览器尚未完成的登录。服务端通过 `user_info` 取得组织和 Open ID，签名 Cookie 包含应用和组织，不包含访问令牌。旧 Cookie 或应用切换后需重新登录。个人功能另见[个人设置](user-settings.md)。
+
 ```mermaid
 flowchart LR
   Browser --> WebServer

@@ -4,7 +4,9 @@ import { CliCommandExecutor } from '@deepseek-ai/dsh-cli-account'
 import { LarkCli, PROGRAM, parseJson } from './cli.ts'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { z as zod } from 'zod'
-import { accountStatusSchema } from './account.ts'
+import { accountStatusSchema, deviceLogin, NotConfigured } from './account.ts'
+
+const documentUrl = /^https:\/\/[a-z0-9-]+\.(?:feishu\.cn|larksuite\.com)\/(?:wiki|docx)\/[a-zA-Z0-9_-]+$/u
 
 /** One normalized inbound private message, channel-independent. */
 export interface DmMessage {
@@ -32,7 +34,7 @@ export interface SendResult {
 
 /** Only a verified user with a nonempty open ID can own a direct-message operation. */
 export type DmAuthStatus =
-  | { connected: true; openId: string; userName?: string }
+  | { connected: true; openId: string; userName?: string; documents?: boolean; replies?: boolean }
   | { connected: false; reason: 'unavailable' | 'unverified' }
 
 /** User-authorized Feishu private-message operations. */
@@ -58,7 +60,7 @@ export interface DmProvider {
     signal: AbortSignal,
   ): Promise<SendResult>
   /** Check the signed-in CLI identity. */
-  authStatus(signal: AbortSignal): Promise<DmAuthStatus>
+  authStatus(signal: AbortSignal, feature?: 'documents' | 'replies' | 'identity'): Promise<DmAuthStatus>
   /** Whether draft text carries a channel-specific identifier that must not leave as a reply body. */
   leaksPlatformId(text: string): boolean
 }
@@ -166,6 +168,23 @@ function normalize(item: zod.infer<typeof searchItemSchema>): DmMessage | undefi
 /** The lark-cli handle one plugin mount owns: the provider seam plus the lifecycle around it. */
 export interface LarkHandle {
   readonly provider: DmProvider
+  login(offer: (link: string) => void, signal: AbortSignal, feature?: 'documents' | 'replies'): Promise<void | {
+    reason: 'account' | 'required' | 'optional'
+    missing: string[]
+  }>
+  logout(signal: AbortSignal): Promise<void>
+  /** Resolve only this account's direct chat with the connected app bot. */
+  approvalChat(botOpenId: string, signal: AbortSignal): Promise<string | undefined>
+  contacts(query: string, signal: AbortSignal): Promise<{ openId: string; name: string }[]>
+  /** Search one operator-selected Wiki space. Never fall back to the whole account. */
+  searchSpace(space: string, query: string, signal: AbortSignal): Promise<{ title: string; summary: string }[]>
+  /** Only a named personal profile can search and read its current documents. */
+  readonly personalDocs?: {
+    search(query: string, signal: AbortSignal): Promise<{ title: string; url: string }[]>
+    read(url: string, signal: AbortSignal): Promise<{ title: string; revision_id: number; content: string } | undefined>
+  }
+  /** Read one configured heading at the current revision without expanding the comments sidecar. */
+  readSection(document: string, heading: string, revision: number, signal: AbortSignal): Promise<string | undefined>
   /** The absolute lark-cli executable, as the connector's managed `@larksuite/cli` package or `binDir` resolves it. */
   readonly executable: string
   /** Whether the executable is in place; the feishu connector row downloads a missing one on load. */
@@ -185,16 +204,27 @@ export interface LarkHandle {
 export function createLarkHandle(
   subprocess: SubprocessRuntime,
   logger: Context['logger'],
-  opts: { binDir: string | undefined; commandTimeoutMs: number },
+  opts: {
+    binDir: string | undefined
+    commandTimeoutMs: number
+    tenant?: (() => string | undefined) | undefined
+    personal?: { appId: string; owner: string } | undefined
+  },
 ): LarkHandle {
   const cli = new LarkCli(opts.binDir, subprocess, logger)
   const runner = new CliCommandExecutor(subprocess, {
     program: PROGRAM, executable: cli.executable, commandTimeoutMs: opts.commandTimeoutMs,
   })
 
+  const personal = opts.personal
+  const profile = personal ? ['--profile', personal.owner] : []
+  const replies = ['search:message', 'im:message.p2p_msg:get_as_user', 'im:message.send_as_user']
+  const documents = ['docx:document:readonly', 'search:docs:read']
+  const contacts = ['contact:user:search', 'im:chat:read', 'contact:user.basic_profile:readonly']
+
   /** Run one command and parse its JSON stdout; errors omit arguments and private content. */
   async function runJson(args: readonly string[], signal: AbortSignal): Promise<unknown> {
-    const result = await runner.run(args, signal)
+    const result = await runner.run([...args, ...profile], signal)
     if (result.exitCode !== 0) {
       throw new Error(`Feishu ${args[1]} exited ${String(result.exitCode ?? 'a signal')}`)
     }
@@ -247,19 +277,35 @@ export function createLarkHandle(
       ))
       const messageId = parsed.data?.message_id ?? parsed.message_id
       if (parsed.ok === false || parsed.error !== undefined) {
-        const error = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message ?? parsed.error?.type
-        return { ok: false, error: error ?? 'send failed' }
+        return { ok: false, error: 'send failed' }
       }
       return messageId ? { ok: true, messageId } : { ok: false, error: 'unknown_delivery' }
     },
-    async authStatus(signal) {
+    async authStatus(signal, feature = 'replies') {
       const raw = await runJson(['auth', 'status', '--verify', '--json'], signal).catch(() => undefined)
       const status = accountStatusSchema.safeParse(raw)
       if (!status.success) return { connected: false, reason: 'unavailable' }
       const user = status.data.identities.user
+      if (personal && (status.data.appId !== personal.appId || user.openId !== personal.owner)) {
+        return { connected: false, reason: 'unverified' }
+      }
       if (!user.available || !user.verified || !user.openId) return { connected: false, reason: 'unverified' }
+      const scopes = new Set(user.scope?.split(/[\s,]+/u))
+      const hasDocs = documents.every(scope => scopes.has(scope))
+      const hasReplies = replies.every(scope => scopes.has(scope))
+      if (personal && ((feature === 'documents' && !hasDocs) || (feature === 'replies' && !hasReplies))) {
+        return { connected: false, reason: 'unverified' }
+      }
+      if (personal && opts.tenant) {
+        const tenant = opts.tenant()
+        if (!tenant) return { connected: false, reason: 'unverified' }
+        const info = await runJson(['api', 'GET', '/open-apis/authen/v1/user_info', '--as', 'user'], signal).catch(() => undefined)
+        const parsed = zod.object({ data: zod.object({ open_id: zod.literal(personal.owner), tenant_key: zod.literal(tenant) }) })
+        if (!parsed.safeParse(info).success || tenant !== opts.tenant()) return { connected: false, reason: 'unverified' }
+      }
       return {
         connected: true, openId: user.openId,
+        ...personal && { documents: hasDocs, replies: hasReplies },
         ...user.userName === undefined ? {} : { userName: user.userName },
       }
     },
@@ -268,8 +314,136 @@ export function createLarkHandle(
     },
   }
 
+  /** Provision only a missing named profile. A status failure must never overwrite an existing account. */
+  async function prepare(signal: AbortSignal): Promise<void> {
+    if (!personal) throw new Error('Missing personal profile')
+    const args = ['auth', 'status', '--json', ...profile]
+    const status = await runner.run(args, signal)
+    if (status.exitCode === 0) {
+      const app = zod.object({
+        appId: zod.string(),
+        identities: zod.object({ user: zod.object({ openId: zod.string().optional() }) }).optional(),
+      }).parse(parseJson(['auth', 'status'], status.stdout))
+      if (app.appId !== personal.appId) throw new Error('Feishu application mismatch')
+      if (app.identities?.user.openId && app.identities.user.openId !== personal.owner) throw new Error('Feishu account mismatch')
+      return
+    }
+    const missing = NotConfigured.safeParse(parseJson(['auth', 'status'], status.stderr || status.stdout))
+    const secret = process.env.DSH_FEISHU_APP_SECRET
+    if (!missing.success || opts.binDir || !secret || process.env.DSH_FEISHU_APP_ID !== personal.appId) {
+      throw new Error('Feishu profile unavailable')
+    }
+    const init = await runner.run(['config', 'init', '--name', personal.owner, '--app-id', personal.appId,
+      '--app-secret-stdin'], signal, { stdin: secret })
+    if (init.exitCode !== 0) throw new Error('Feishu profile setup failed')
+  }
+
   return {
     provider,
+    async login(offer, signal, feature = 'replies') {
+      if (!personal) throw new Error('Missing personal profile')
+      await prepare(signal)
+      const current = await provider.authStatus(signal, 'identity')
+      if (current.connected && current[feature]) return
+      const required = feature === 'documents' ? documents : replies
+      const optional = feature === 'documents' ? [] : contacts
+      const retained = current.connected && current.documents
+        ? documents
+        : current.connected && current.replies ? [...replies, ...contacts] : []
+      const result = await deviceLogin(options => runner.run(
+        ['auth', 'login', '--scope', [...required, ...optional, ...retained].join(' '), '--json', ...profile],
+        signal, options), (link) => {
+        const url = new URL(link)
+        if (url.protocol === 'https:' && /(^|\.)(feishu\.cn|larksuite\.com)$/u.test(url.hostname)) offer(url.href)
+      })
+      if (result.user_open_id !== personal.owner) {
+        if (!opts.tenant) await this.logout(signal)
+        return { reason: 'account', missing: [] }
+      }
+      const missing = required.filter(scope => result.missing.includes(scope))
+      if (missing.length) {
+        if (!current.connected || (!current.documents && !current.replies)) await this.logout(signal)
+        return { reason: 'required', missing }
+      }
+      const skipped = optional.filter(scope => result.missing.includes(scope))
+      if (skipped.length) return { reason: 'optional', missing: skipped }
+    },
+    async logout(signal) {
+      if (!personal) throw new Error('Missing personal profile')
+      if (opts.tenant) {
+        const status = accountStatusSchema.parse(await runJson(['auth', 'status', '--json'], signal))
+        if (status.appId !== personal.appId || status.identities.user.openId !== personal.owner) throw new Error('Cannot verify the account to disconnect')
+      }
+      const result = await runner.run(['auth', 'logout', '--json', ...profile], signal)
+      if (result.exitCode !== 0) throw new Error('Feishu sign-out failed')
+    },
+    async approvalChat(botOpenId, signal) {
+      if (!personal || !botOpenId || botOpenId === personal.owner) return undefined
+      const raw = await runJson(['api', 'POST', '/open-apis/im/v1/chat_p2p/batch_query', '--as', 'bot',
+        '--params', JSON.stringify({ user_id_type: 'open_id' }), '--data', JSON.stringify({ chatter_ids: [personal.owner] })], signal)
+      const result = zod.object({ data: zod.object({ p2p_chats: zod.array(zod.object({
+        chat_id: zod.string().regex(/^oc_[a-zA-Z0-9_-]+$/u), chatter_id1: zod.string(), chatter_id2: zod.string(),
+      })).length(1) }) }).safeParse(raw)
+      const pair = result.data?.data.p2p_chats[0]
+      if (!pair) return undefined
+      const participants = [pair.chatter_id1, pair.chatter_id2]
+      return participants.includes(botOpenId) && participants.includes(personal.owner) ? pair.chat_id : undefined
+    },
+    async contacts(query, signal) {
+      const raw = await runJson(['contact', '+search-user', '--as', 'user', '--query=' + query, '--format', 'json'], signal)
+      const user = zod.object({ open_id: zod.string().regex(/^ou_[a-zA-Z0-9_-]+$/u), localized_name: zod.string() })
+      return zod.object({ data: zod.object({ users: zod.array(user) }) }).parse(raw).data.users
+        .filter(item => item.open_id !== personal?.owner).map(item => ({ openId: item.open_id, name: item.localized_name }))
+    },
+    ...personal && { personalDocs: {
+      async search(query: string, signal: AbortSignal) {
+        if (!/^.{1,30}$/u.test(query.trim())) return []
+        const raw = await runJson(['drive', '+search', '--as', 'user', '--query=' + query.trim(), '--format', 'json'], signal)
+        const page = zod.object({ results: zod.array(zod.object({
+          title: zod.string().optional(), title_highlighted: zod.string().optional(), url: zod.string().optional(),
+        })) })
+        const result = zod.union([page, zod.object({ data: page })]).parse(raw)
+        const rows = 'data' in result ? result.data.results : result.results
+        return rows.flatMap((row) => {
+          const title = (row.title ?? row.title_highlighted ?? '').replace(/<\/?hb?>/gu, '').trim()
+          return title && row.url && documentUrl.test(row.url) ? [{ title, url: row.url }] : []
+        })
+      },
+      async read(url: string, signal: AbortSignal) {
+        if (!documentUrl.test(url)) return undefined
+        const raw = await runJson(['docs', '+fetch', '--as', 'user', '--doc', url, '--doc-format', 'markdown', '--format', 'json'], signal)
+        const result = zod.object({ ok: zod.literal(true).optional(), data: zod.object({ document: zod.object({
+          title: zod.string().optional().default(''), revision_id: zod.number().int().nonnegative(), content: zod.string().min(1),
+        }) }) }).safeParse(raw)
+        return result.success ? result.data.data.document : undefined
+      },
+    } },
+    async searchSpace(space, query, signal) {
+      if (!/^[a-zA-Z0-9_]+$/u.test(space) || !query.trim() || !/^.{1,30}$/u.test(query)) return []
+      const raw = await runJson(['drive', '+search', '--as', 'user', '--space-ids', space, '--query=' + query, '--format', 'json'], signal)
+      const page = zod.object({ results: zod.array(zod.object({
+        title: zod.string().optional(), title_highlighted: zod.string().optional(), summary_highlighted: zod.string().optional(),
+      })) })
+      const parsed = zod.union([page, zod.object({ data: page })]).safeParse(raw)
+      if (!parsed.success) throw new Error('Invalid Feishu space search response')
+      const results = 'data' in parsed.data ? parsed.data.data.results : parsed.data.results
+      const plain = (value: string) => value.replace(/<\/?hb?>/gu, '').trim()
+      return results.map(item => ({
+        title: plain(item.title ?? item.title_highlighted ?? ''), summary: plain(item.summary_highlighted ?? ''),
+      })).filter(item => item.title)
+    },
+    async readSection(document, heading, revision, signal) {
+      if (![document, heading].every(id => /^[a-zA-Z0-9_-]+$/u.test(id) && !id.startsWith('-'))) return undefined
+      const raw = await runJson(['docs', '+fetch', '--as', 'user', '--doc', document, '--scope', 'section',
+        '--start-block-id', heading, '--doc-format', 'markdown'], signal)
+      const parsed = zod.object({
+        ok: zod.literal(true).optional(),
+        data: zod.object({ document: zod.object({
+          document_id: zod.literal(document), revision_id: zod.literal(revision), content: zod.string().trim().min(1),
+        }) }),
+      }).safeParse(raw)
+      return parsed.success ? parsed.data.data.document.content : undefined
+    },
     executable: cli.executable,
     installed: () => cli.installed(),
     dispose: () => runner.dispose(),

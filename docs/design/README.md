@@ -31,6 +31,7 @@
 | 文档（插件 id） | 类型 | 内容摘要 |
 |---|---|---|
 | [auth-gate](auth-gate.md) | 设计 | OAuth、HTTP 门控、`ctx.authIdentity` |
+| [user-settings](user-settings.md) | 待飞书联调 | 头像面板、个人功能设置页、私信代答开关与飞书扫码授权 |
 | [auth-tenant](auth-tenant.md) | 设计 | 租户目录、fs/session、Remote 与工具守卫 |
 | [mcp-gateway](mcp-gateway.md) | 设计 | 企业 MCP 网关 OAuth 与虚拟服务挂载 |
 | [audit-review](audit-review.md) | 设计 | 审计投影、`audit_write`、审查 UI |
@@ -38,8 +39,8 @@
 | [tool-db](tool-db.md) | 设计 | 可选 SQL 工具（patch 默认禁用） |
 | [wiki-tools](wiki-tools.md) | 设计 | `.wiki` 准则读写 |
 | [document-tools](document-tools.md) | 设计 | docx 转换与分析 |
-| [im-reply](im-reply.md) | 设计 | 白名单私信代答、主人确认后以本人身份发出 |
-| [im-knowledge](im-knowledge.md) | 提案 | 个人技能、飞书知识取证、私信与机器人问答、云端租户隔离 |
+| [im-reply](im-reply.md) | 待飞书联调 | 按联系人范围代答、主人确认后以本人身份发出 |
+| [knowledge](knowledge.md) | 待飞书联调 | Web 与私信共用的知识问答、飞书检索、资料发布权限与租户隔离 |
 | [agent-test](agent-test.md) | **测试** | 企业场景 `ENT-*` + 技术用例 `EXT-*` |
 
 测试分层：L1 包内单测、L2 `pnpm test --filter`、L3 见上表（手工）。改设计不变量时同步更新对应用例预期。

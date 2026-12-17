@@ -130,6 +130,7 @@ describe('IM bundle rows', () => {
       ['im-qq', '@deepseek-ai/cordis-plugin-im-adapter-qq'],
       ['im', '@deepseek-ai/dsh-im'],
       ['im-session-commands', '@deepseek-ai/dsh-im-session-commands'],
+      ['im-reply', '@deepseek-ai/dsh-im-reply'],
     ])
   })
 
@@ -290,8 +291,8 @@ describe('IM bundle Loader composition', () => {
       'im-http',
       'im-session-commands',
     ])
-    // The only disabled row is the QQ adapter.
-    expect(inactive(booted.ctx).sort()).toEqual(['im-qq'])
+    // Neither QQ nor personal proxy replies activate by default.
+    expect(inactive(booted.ctx).sort()).toEqual(['im-qq', 'im-reply'])
     // `im-http` stays inside the isolated `im` realm so the root context has no `http` service and another plugin can
     // mount its own `http` without colliding.
     expect(booted.ctx.get('http')).toBeUndefined()

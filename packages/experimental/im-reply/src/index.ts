@@ -1,26 +1,25 @@
 /**
- * `@deepseek-ai/dsh-im-reply` — private-message proxy answering for one owner. The plugin mounts at the host scope:
- * it opens the durable `im_reply` domain exactly once, shares that opened runtime through `ctx.provide` so the
- * preset-mounted `./tools` plugin (running inside each per-peer agent scope) reuses the same domain rather than
- * re-opening it, registers the `im-reply` agent preset with peer replies and owner-only decisions, and
- * starts the inbound poller, the approval bridge, the owner-chat command listener, and the `/im-reply` command panel.
- * Every deployment-varying choice is a validated {@link ImReplyConfig} field; nothing here polls or sends unless the
- * operator both mounts the plugin and sets `enabled`.
+ * Each approved account has its own storage domain, CLI profile, session prefix and agent preset.
+ * Without webOwners the plugin preserves the standalone CLI account and owner command panel.
  * @module @deepseek-ai/dsh-im-reply
  */
+import { manage, settingsRequest } from './settings.ts'
+import { tenantKnowledgeTools } from './knowledge.ts'
+import { isAbsolute } from 'node:path'
 import { createLarkHandle } from '@deepseek-ai/dsh-feishu'
 import { startApprovalBridge } from './approval.ts'
 import { WriteQueue } from '@deepseek-ai/dsh-im'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ImChatKey } from '@deepseek-ai/dsh-im'
-import type {} from '@deepseek-ai/dsh-storage-domain'
+import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import { z } from 'zod'
 import type {} from '@deepseek-ai/dsh-im'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import {
-  CONTROL_KEY, imReplyDomain, PROXY_TOOL_RESTRICTION, registerCommands, authReport, recoverInterrupted,
+  KEY_PREFIX, replyModel, accountKey, draftDigest, imReplyDomain, proxyTools, registerCommands, authReport, recoverInterrupted,
   startCommandListener, startPolling, type ImReplyConfig, type ImReplyRuntime,
 } from './runtime.ts'
 
@@ -38,14 +37,13 @@ export const inject = ['storageDomain', 'im', 'commands', 'agentPresets', 'subpr
  */
 async function ensureControlSession(rt: ImReplyRuntime): Promise<void> {
   await rt.ctx.im.sessions.ensure({
-    key: CONTROL_KEY,
+    key: (rt.prefix ?? KEY_PREFIX) + 'control',
     owner: 'im-reply',
     composition: {
       agentPreset: rt.config.agentPreset,
       cwd: rt.config.cwd,
-      provider: rt.config.provider,
-      model: rt.config.model,
-      restrict: PROXY_TOOL_RESTRICTION,
+      ...replyModel(rt),
+      restrict: proxyTools(rt.config),
     },
     bindings: [{ chat: brandString<ImChatKey>(rt.config.ownerChatKey), writable: true, home: true }],
   })
@@ -62,9 +60,87 @@ async function ensureControlSession(rt: ImReplyRuntime): Promise<void> {
  *   proxy, and a silent start would answer from an unknown identity.
  */
 export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> {
-  const domain = await ctx.storageDomain.open(imReplyDomain)
+  if (Boolean(config.provider) !== Boolean(config.model)) throw new Error('代答提供商和模型需要同时配置或同时省略')
+  for (const dir of [config.sharedWikiDir, config.supportSkillDir]) {
+    if (dir && !isAbsolute(dir)) throw new Error('私信共享 Wiki 和技能目录需要绝对路径')
+  }
+  const accounts = new Map<string, ImReplyRuntime>()
+  if (!config.webOwners.length) {
+    ctx.provide('imReply', { accounts })
+    await mount(ctx, config, accounts)
+    return
+  }
+  const appId = /^lark:(cli_[a-zA-Z0-9_-]+)\|auto$/u.exec(config.ownerChatKey)?.[1]
+  const local = process.env.DSH_MULTI_TENANT === 'false'
+  const selfService = config.webOwners.length === 1 && config.webOwners[0] === '*'
+  if (!appId || !config.enabled || (local && (selfService || config.webOwners.length > 1))
+    || new Set(config.webOwners).size !== config.webOwners.length
+    || (!selfService && config.webOwners.some(owner => !ownerId.safeParse(owner).success))) {
+    throw new Error('个人代答需要 enabled、唯一的飞书用户和 lark:应用ID|auto。自助开通仅支持多租户。')
+  }
+  ctx.provide('imReply', { accounts, appId })
+  const open = async (owner: string) => {
+    const id = accountKey(appId, owner)
+    return mount(ctx, { ...config, enabled: false, agentPreset: config.agentPreset + '-' + id }, accounts, { appId, owner, id })
+  }
+  if (!local) {
+    ctx.inject(['tools', 'authIdentity', 'tenantScope'], (scope) => {
+      for (const tool of tenantKnowledgeTools(scope, config.knowledgeMaxChars, true)) scope.tools.register(tool)
+    })
+    const dispose = await ctx.agentPresets.register({
+      id: config.agentPreset + '-knowledge', name: '知识问答',
+      description: '使用当前账号已授权的共享知识。',
+      plugins: [{ name: '@deepseek-ai/dsh-im-reply/knowledge', config: { ownerOpenId: '*', includeShared: true } }],
+    })
+    ctx.effect(() => dispose, 'im-reply.knowledgePreset()')
+  }
+  if (!selfService) {
+    for (const owner of config.webOwners) await open(owner)
+    return
+  }
+  const registry = await ctx.storageDomain.open(defineDomain({
+    name: 'im_reply_users_' + draftDigest(appId).slice(0, 32), version: 1, tables: { owners: domainTable(ownerId) },
+  }))
+  ctx.effect(() => () => registry.close(), 'im-reply.registry()')
+  const owners = registry.table('owners')
+  const handlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const enrollment = new WriteQueue()
+  const restore = async (owner: string) => {
+    const handle = await open(owner)
+    if (!handle) throw new Error('Missing personal settings')
+    handlers.set(owner, handle)
+    return handle
+  }
+  for (const [, owner] of owners.entries()) await restore(owner)
+  await ctx.inject(['authIdentity', 'tenantScope'], (scoped) => {
+    const identity = scoped.authIdentity
+    if (!identity) throw new Error('Missing login identity')
+    scoped.effect(() => identity.registerEnrollment(appId, async (owner, input) => {
+      ownerId.parse(owner)
+      settingsRequest.parse(input)
+      const handle = await enrollment.run(async () => {
+        if (!identity.replyRoot(appId, owner)) throw new Error('Missing personal space')
+        const existing = handlers.get(owner)
+        if (existing) return existing
+        await owners.put(owner, owner)
+        return restore(owner)
+      })
+      return handle(input)
+    }), 'im-reply.enroll()')
+  })
+  ctx.effect(() => () => enrollment.drain(), 'im-reply.enrollmentQueue()')
+}
+
+const ownerId = z.string().regex(/^ou_[a-zA-Z0-9_-]+$/u)
+
+/** Mount one account with its own CLI, durable tables, sessions, approvals and send queue. */
+async function mount(ctx: Context, config: ImReplyConfig, accounts: Map<string, ImReplyRuntime>,
+  personal?: { appId: string; owner: string; id: string }): Promise<((input: unknown) => Promise<unknown>) | undefined> {
+  const domain = await ctx.storageDomain.open(personal ? { ...imReplyDomain, name: 'im_reply_' + personal.id } : imReplyDomain)
   ctx.effect(() => () => domain.close(), 'im-reply.domain()')
   const lark = createLarkHandle(ctx.subprocess, ctx.logger, {
+    personal, tenant: personal && process.env.DSH_MULTI_TENANT !== 'false'
+      ? () => ctx.get('authIdentity')?.replyTenant(personal.appId, personal.owner) : undefined,
     binDir: config.larkBinDir, commandTimeoutMs: config.commandTimeoutMs,
   })
   ctx.effect(() => () => lark.dispose(), 'im-reply.lark()')
@@ -74,35 +150,47 @@ export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> 
 
   // Resolve the owner whenever the CLI is signed in, including while the plugin is disabled, so `/im-reply`
   // can still maintain the whitelist. An enabled plugin with no verified identity fails loud.
-  const auth = await lark.provider.authStatus(new AbortController().signal)
-  if (config.enabled && !auth.connected) {
+  const auth = personal ? undefined : await lark.provider.authStatus(new AbortController().signal)
+  if (config.enabled && auth && !auth.connected) {
     throw new Error(`im-reply cannot start enabled: ${authReport(auth)}`)
   }
-  const ownerOpenId = auth.connected ? auth.openId : ''
+  const ownerOpenId = personal?.owner ?? (auth?.connected ? auth.openId : '')
 
   const rt: ImReplyRuntime = {
-    ctx, config, domain, provider: lark.provider, ownerOpenId, lastCardFailure: '',
+    ctx, config, domain, provider: lark.provider, readSection: lark.readSection.bind(lark),
+    personalDocs: lark.personalDocs,
+    searchSpace: lark.searchSpace.bind(lark), ownerOpenId, lastCardFailure: '',
     sends: new WriteQueue(), searchFailureNotified: false,
     cancelPeerApprovals: () => {
       // Replaced by the approval bridge; a pause before the bridge mounts has no card to cancel.
     },
   }
-  ctx.provide('imReply', rt)
+  if (config.sharedWikiDir) {
+    ctx.inject(['fs', 'workingDirectory', 'sandboxPolicy'], (scoped) => {
+      rt.wikiContext = scoped
+      scoped.effect(() => () => { delete rt.wikiContext }, 'im-reply.wiki()')
+    })
+  }
+  if (personal) rt.prefix = KEY_PREFIX + personal.id + ':'
+  accounts.set(personal?.id ?? '', rt)
 
   const disposePreset = await ctx.agentPresets.register({
     id: config.agentPreset,
     name: '私信代答',
     description: 'Review a private conversation, notify the owner or propose a reply for approval.',
-    plugins: [{ name: '@deepseek-ai/dsh-im-reply/tools' }],
+    plugins: [{ name: '@deepseek-ai/dsh-im-reply/tools', ...personal && { config: { account: personal.id } } }],
   })
   ctx.effect(() => disposePreset, 'im-reply.preset()')
 
-  registerCommands(rt)
+  if (!personal) registerCommands(rt)
   startApprovalBridge(rt)
   startCommandListener(rt)
-  if (config.enabled) {
+  if (personal) {
+    return manage(rt, lark, personal.appId, ensureControlSession)
+  } else if (config.enabled) {
     await ensureControlSession(rt)
     await recoverInterrupted(rt)
     startPolling(rt)
   }
+  return undefined
 }

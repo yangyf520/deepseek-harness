@@ -68,3 +68,21 @@ it('serializes overlapping saves and continues after a rejected write', async ()
   expect(calls).toEqual(['rejected', 'saved'])
   expect(ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'test', model: 'final' })
 })
+
+it('uses live host defaults until each user chooses a model without editing the profile', async () => {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  let user = 'alice'
+  const choices = new Map<string, { provider: string; model: string }>()
+  ctx.provide('modelPreferences', {
+    current: () => choices.get(user),
+    save: (next: ReturnType<DefaultModel['currentSelection']>) => { choices.set(user, next) },
+  })
+  const live = await liveConfig(ctx, DefaultModel, { provider: 'system', model: 'flash' })
+  expect(ctx.agentDefaultModel.currentSelection().model).toBe('flash')
+  await ctx.agentDefaultModel.saveSelection({ provider: 'personal', model: 'pro' })
+  await live.update({ provider: 'system', model: 'new' })
+  expect(ctx.agentDefaultModel.currentSelection().model).toBe('pro')
+  user = 'bob'
+  expect(ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'system', model: 'new' })
+})

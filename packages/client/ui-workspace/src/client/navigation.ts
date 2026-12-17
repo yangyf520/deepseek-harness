@@ -379,16 +379,46 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       : undefined
     const target = workspaceId ?? currentWorkspaceId ?? recent
     if (target === undefined) {
-      if (initializeDraft) {
-        this.notify({ kind: 'createFailed', message: this.ctx.locale.bind('workspace')('draft.workspaceRequired') })
+      // A Workspace is registered for this request only once both catalogs have answered.
+      // While they load, the choice belongs to the restore path, so the report stays where
+      // the caller left it. With nothing current, recent, or registered, land in the
+      // caller's own default, which the Host registers idempotently, rather than leaving an
+      // unselected Composer.
+      if (workspace.phase !== 'ready' || sessions.phase !== 'ready') {
+        this.reportUnselectedWorkspace(initializeDraft)
         return
       }
-      this.clearMain()
+      const navigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
+      void this.initializeDefaultWorkspace(navigation).then((prepared) => {
+        if (navigation.aborted) return
+        if (prepared === undefined) this.reportUnselectedWorkspace(initializeDraft)
+        else this.openNewSession(prepared.workspaceId, initializeDraft, draftOptions, agentPreset)
+      })
       return
     }
-    const opening = this.openWorkspace(target, initializeDraft ? (id) => {
+    this.openNewSession(target, initializeDraft, draftOptions, agentPreset)
+  }
+
+  /** Report that a New Session request found no Workspace: a drafted request says so, an undrafted one clears the view. */
+  private reportUnselectedWorkspace(initializeDraft: boolean): void {
+    if (initializeDraft) {
+      this.notify({ kind: 'createFailed', message: this.ctx.locale.bind('workspace')('draft.workspaceRequired') })
+    } else {
+      this.clearMain()
+    }
+  }
+
+  /** Open a new Session in `workspaceId`, optionally priming its draft. */
+  private openNewSession(
+    workspaceId: WorkspaceId,
+    initializeDraft: boolean,
+    draftOptions: DraftInitializationOptions | undefined,
+    agentPreset: string | undefined,
+  ): void {
+    const opening = this.openWorkspace(workspaceId, initializeDraft ? (id) => {
       const binding = this.sessions.binding(id)
       if (binding === undefined) this.draftPreparationFailed()
+      if (draftOptions === undefined) this.draftPreparationFailed()
       this.prepareDraft(binding, draftOptions)
     } : undefined, agentPreset === undefined ? {} : { agentPreset })
     void opening.catch(
@@ -512,10 +542,14 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       sessionId = await this.restoreBlank(workspace.workspaceId, summary.id)
     }
     let target = workspace?.workspaceId ?? recentWorkspace(workspaces.items, sessions.byId)
-    if (target === undefined && workspaces.items.length === 0 && sessions.ids.length === 0) {
+    // The personal default is the landing spot of an account that has no Session yet, and
+    // nothing else: a returning choice stays on the Workspace the saved Session belongs to.
+    // The Host registers the default idempotently, and a Workspace that is merely visible —
+    // shared, with no Session of this account in it — must not suppress a first sign-in.
+    if (sessions.ids.length === 0) {
       const prepared = await this.initializeDefaultWorkspace(navigation)
       if (navigation.aborted) return
-      target = prepared?.workspaceId
+      target = prepared?.workspaceId ?? target
     }
     if (sessionId === undefined && target !== undefined) sessionId = await this.connectWorkspace(target)
     if (sessionId !== undefined && !navigation.aborted) {

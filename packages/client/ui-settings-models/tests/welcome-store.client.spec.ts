@@ -51,10 +51,24 @@ function buildWelcome(
     mirror,
     schemaService,
   )
-  return { mirror, controller: new WelcomeNoticeStore(scope) }
+  return { mirror, controller: new WelcomeNoticeStore(scope, () => mirror.getSnapshot().view?.restricted === true) }
 }
 
 describe('WelcomeNoticeStore', () => {
+  it('dismisses the notice locally when the host withholds configuration', async () => {
+    const mutate = vi.fn()
+    const { mirror, controller } = buildWelcome({
+      describe: vi.fn(async () => ({ ok: false, error: new RemoteError('settings/restricted', 'restricted', {}) })),
+      mutate,
+    })
+    await mirror.load()
+    await controller.load()
+    expect(controller.store.getSnapshot().acknowledged).toBe(false)
+    expect(await controller.acknowledge()).toBe(true)
+    expect(controller.store.getSnapshot().acknowledged).toBe(true)
+    expect(mutate).not.toHaveBeenCalled()
+  })
+
   it('acknowledges only the exact current copy version', async () => {
     for (const [version, acknowledged] of [
       [undefined, false],

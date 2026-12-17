@@ -6,9 +6,11 @@
   },
   "include": ["src/**/*.ts"],
   "references": [
+    { "path": "../../core/agent-default-model" },
     { "path": "../auth-gate" },
     { "path": "../../api/gateway/tsconfig.host.json" },
     { "path": "../../api/session-controller/tsconfig.host.json" },
+    { "path": "../../api/settings-controller" },
     { "path": "../../api/workspace-controller/tsconfig.host.json" },
     { "path": "../../client/connection/tsconfig.host.json" },
     { "path": "../../typert/protocol" },

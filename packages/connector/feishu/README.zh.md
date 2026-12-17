@@ -11,6 +11,8 @@ kind: "package-bundle"
 
 飞书插件让对话通过官方 `lark-cli` 使用飞书。它安装固定版本的 `@larksuite/cli`，下载缺失的 `lark-cli` 可执行文件，在运行时上下文中把这个可执行文件的绝对路径告诉模型，并注册一个 `feishu` skill，为该 CLI 内嵌的子指南提供索引。它把账号注册到 [连接器账号注册表](../../client/ui-connector-account/README.zh.md)，其插件页区块负责检查默认账号、通过 CLI 的浏览器流程关联应用并登录、退出登录以及取消操作。CLI 把凭据保存在默认配置中，用户自己的终端也共用这份配置。仅支持 macOS 和 Windows x64。
 
+个人连接器仅在指定用户配置时提供只读文档搜索和 Wiki、Docx 正文读取。这些操作使用已有用户权限，不发起登录或申请额外权限。
+
 ## 目录
 
 - [使用本包](#use-this-package)
@@ -56,7 +58,7 @@ pnpm 会拦截 `@larksuite/cli` 的安装脚本，该脚本负责下载并校验
 |---|---|
 | `check` | `lark-cli` 缺失时先下载，然后重新检查账号；没有操作运行时，每个打开 Web 应用的浏览器会触发一次 |
 | `link-app` | 运行 `config init --new`，用用户新建或选择的应用替换 CLI 的默认配置，其中的登录和其他应用一并替换；不会登录。更换已关联的应用前会先询问 |
-| `sign-in` | 为已关联的应用运行 `auth login --json`，并确认登录的是同一个用户 |
+| `sign-in` | 为已关联的应用运行 `auth login --scope contact:user.base:readonly --json`，并确认登录的是同一个用户 |
 | `sign-out` | 用户确认后运行 `auth logout --json`，同时退出用户自己终端里的登录，然后重新检查 |
 | 取消 | 在下载、应用配置或登录期间取消操作并等待其命令退出；其他步骤会被忽略 |
 
@@ -169,7 +171,7 @@ Feishu CLI: run `lark-cli` by its absolute path with the call operator, & '<binD
 - 仅支持 macOS 和 Windows x64；其他平台未经验证。
 - 命令必须在本 Host 上运行。组合把命令放到别处运行（例如通过 SSH）时，插件仍会加载，但每条运行 `lark-cli` 的命令都会因为那里没有这个路径而失败。
 - 插件使用 CLI 的默认配置。在 DSH 中登录或退出会影响用户自己的终端，没有 DSH 私有账号或账号选择器。插件不提供解绑操作；关闭插件会保留配置与登录。
-- 登录从 `lark-cli auth login --json` 的事件中读取设备授权链接和完成结果；CLI 版本改变这些事件时，连接以可重试的结果失败。
+- 登录从 `lark-cli auth login --scope contact:user.base:readonly --json` 的事件中读取设备授权链接和完成结果；CLI 版本改变这些事件时，连接以可重试的结果失败。
 - 入口的子指南索引对应 `lark-cli` 1.0.97；固定到另一个 `@larksuite/cli` 版本时，需要对照该版本的 `lark-cli skills list` 检查索引。
 - 在文件沙箱下，普通命令中的 token 刷新可能被拒绝，此时需要单条命令审批。
 - 没有运行 `@larksuite/cli` 安装脚本的安装，在第一次检查时需要 `curl`、`tar`（Windows 上为 PowerShell），以及到 GitHub 或 npm 镜像的网络；下载成功之前没有 `feishu` skill 和 CLI 路径。插件已加载期间用户在 DSH 之外安装 `lark-cli` 时，运行时上下文会先于目录给出它的路径，`feishu` skill 要到下一次账号操作（例如插件页的**重试**）才进入目录。页面不显示进度。进程在下载期间退出（例如一次性的 headless 运行）会停止下载，下一个进程重新开始。这样停止或被取消的下载，会把脚本的 `lark-cli-*` 目录（连同未下完的归档）留在系统临时目录中。

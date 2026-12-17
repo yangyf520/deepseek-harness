@@ -126,6 +126,22 @@ export class ImIntake {
   constructor(readonly ctx: Context, readonly config: ImConfig, readonly store: ImStore, readonly host: ImIntakeHost) {}
 
   /**
+   * Admit a platform-verified direct chat without fabricating an inbound message.
+   * @param bot - mounted bot id.
+   * @param user - verified peer of the bot.
+   * @param id - platform chat id for this pair.
+   * @returns the stored key only when the matching source permits publication.
+   */
+  async admitDirect(bot: string, user: string, id: string): Promise<ImChatKey | undefined> {
+    const ref: ChatRef = { id, type: 'direct' }
+    const source = admit(this.config.sources, bot, { chat: ref, sender: { id: user } })
+    if (this.disposed || !source?.writable) return undefined
+    const chat = chatOf(bot, ref, source)
+    await this.store.touchChat(chat)
+    return chat.key
+  }
+
+  /**
    * `satori/receive` listener; resolves after the record is durable (the adapter ACKs afterwards).
    * @param session - the adapter session of one received platform message.
    */
@@ -618,7 +634,7 @@ export async function readWithin<T>(read: Promise<T>, timeout: number, signal?: 
  * @param message - the received platform message (its chat and sender are matched against the rule).
  * @returns the admitting source, or undefined when no rule matches.
  */
-export function admit(sources: readonly ImSourceConfig[], bot: string, message: InboundMessage): ImSourceConfig | undefined {
+export function admit(sources: readonly ImSourceConfig[], bot: string, message: Pick<InboundMessage, 'chat' | 'sender'>): ImSourceConfig | undefined {
   return sources.find(source => admitsChat(source, bot, message.chat) && allows(source.users, message.sender.id))
 }
 
@@ -659,21 +675,48 @@ export function draftOf(bot: Bot, message: InboundMessage, source: ImSourceConfi
 
 /**
  * Parse a slash command after stripping leading self-mentions: `@bot /stop` → `{ name: 'stop', rawInput: '' }`.
- * Only the leading text run is inspected; everything after the command name — further text, mentions rendered as
- * `@name` — becomes `rawInput` with its leading whitespace kept, so a passthrough command sees exactly what was typed.
+ * Normalized message content wraps its inline run in a paragraph, so the run is read from that leading paragraph as
+ * well as from a bare text child. Only the leading text run is inspected; everything after the command name — further
+ * text, mentions rendered as `@name` — becomes `rawInput` with its leading whitespace kept, so a passthrough command
+ * sees exactly what was typed.
  * @param content - Message content.
  * @param selfId - The bot's platform user id (mentions of it are stripped).
  * @returns the parsed command, or undefined when the message does not start with a `/name` token.
  */
 export function parseCommand(content: InboundMessage['content'], selfId: string): ImCommand | undefined {
   const children = content.children
-  const index = children.findIndex(child => !isLeadingDecoration(child, selfId))
-  const head = children[index]
+  let index = 0
+  while (true) {
+    const child = children[index]
+    if (child === undefined || !isLeadingDecoration(child, selfId)) break
+    index += 1
+  }
+  let first = children[index]
+  // A paragraph holding only decorations belongs to the leading mention/whitespace run, not to the message body.
+  while (first !== undefined && isDecorationParagraph(first, selfId)) {
+    index += 1
+    first = children[index]
+  }
+  if (first === undefined) return undefined
+  const inline = first.type === 'p' ? first.children : [first]
+  let at = 0
+  while (true) {
+    const child = inline[at]
+    if (child === undefined || !isLeadingDecoration(child, selfId)) break
+    at += 1
+  }
+  const head = inline[at]
   if (head === undefined || head.type !== 'text') return undefined
   const text = head.attrs.content.replace(/^\s+/, '')
   const name = commandName(text)
   if (name === undefined) return undefined
-  return { name, rawInput: text.slice(name.length + 1) + toText(children.slice(index + 1)) }
+  const rest = [...inline.slice(at + 1), ...children.slice(index + 1)]
+  return { name, rawInput: text.slice(name.length + 1) + toText(rest) }
+}
+
+/** Whether a paragraph holds nothing but leading decorations (a lone self-mention or whitespace). */
+function isDecorationParagraph(node: Element, selfId: string): boolean {
+  return node.type === 'p' && node.children.every(child => isLeadingDecoration(child, selfId))
 }
 
 /** Whether a leading child is stripped before looking for the command: a self-mention or blank text. */

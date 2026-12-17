@@ -135,6 +135,8 @@ export interface ProviderRow {
 
 /** Page snapshot. */
 export interface ModelsSettingsState {
+  /** Public catalog labels for users without provider administration. */
+  sharedModel?: { provider: string; model: string; available: boolean }
   status: 'idle' | 'loading' | 'ready' | 'error'
   /** Whole-load failure text; row-level write failures stay in the editor. */
   error: string | null
@@ -280,6 +282,19 @@ export class ModelsSettingsStore {
       this.failLoad(mirrored.error)
       return
     }
+    if (mirrored.view.restricted) {
+      const catalog = await this.ctx.remote.session.modelCatalog()
+      if (generation !== this.generation) return
+      if (!catalog.ok) { this.failLoad(catalog.error.message); return }
+      const selected = catalog.value.default
+      const group = catalog.value.groups.find(item => item.id === selected.provider)
+      const model = group?.models.find(item => item.id === selected.model)
+      this.store.set({
+        status: 'ready', error: null, credentialError: null, writable: false, rows: [], namespaces: new Map(),
+        sharedModel: { provider: group?.name ?? selected.provider, model: model?.name ?? selected.model, available: !!model },
+      })
+      return
+    }
     const providers = joinProviderDirectory(registered.value, declared.value)
     const writable = mirrored.view.writable
     const views: readonly SettingsNamespaceView[] = mirrored.view.namespaces
@@ -326,6 +341,7 @@ export class ModelsSettingsStore {
       s.status = 'ready'
       s.error = null
       s.credentialError = credentialError
+      delete s.sharedModel
       s.writable = writable
       s.rows = rows.filter(row => row.entry.provider !== 'deepseek-account' || row.accountAvailable === true).map((row) => {
         if (row.entry.provider === 'deepseek-account') return row
@@ -418,7 +434,7 @@ export function onboardingReadiness(state: ModelsSettingsState): OnboardingReadi
       reason: 'load-failed',
     }
   }
-  if (state.rows.some(providerUsable)) return { kind: 'provider-ready' }
+  if (state.sharedModel?.available || state.rows.some(providerUsable)) return { kind: 'provider-ready' }
   const row = state.rows.find(candidate =>
     candidate.entry.provider === 'deepseek-official'
     && candidate.entry.settingsNs === 'llm-deepseek'

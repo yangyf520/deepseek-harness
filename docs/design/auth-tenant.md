@@ -37,11 +37,13 @@ flowchart TB
 | `$DSH_HOME/.shares.json` | 共享空间元数据 |
 | `shared/<name>/work/<tenantId>/` | 共享区内成员工作区 |
 
-**租户 id（`tenantIdOf`）：** 已认领则用目录名；否则 `englishName` / `userId` 或 `tenant-<hash>`。
+**租户 id（`tenantIdOf`）：** 飞书以渠道、应用、组织和 Open ID 核对归属。旧记录仅在渠道和 Open ID 一致时补齐应用和组织。英文名只能为新目录命名，不能认领已有目录；工号不能转移文件。身份变更时请管理员核验原目录，勿直接修改准入名单。
 
 ### 请求上下文
 
 `connection/request`：`contextOfRequest` 成功 → `tenantAls.run`；失败且 `enforcing()` → **401**。`gateway/stream-iterate` 无上下文 → Remote 错误。
+
+成员可在已获授权的共享工作区新建会话。共享会话对该空间成员可见。只读成员仍不能修改共享资料，个人产物写入自己的 `work/<tenantId>/`。直接指定工作目录仍需写权限。
 
 默认 `api-session/create-cwd`、`api-workspace/default-directory` → 当前租户 `userRoot`。
 

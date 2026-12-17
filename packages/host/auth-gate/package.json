@@ -38,7 +38,8 @@
   "dependencies": {
     "@deepseek-ai/dsh-credentials": "workspace:*",
     "@deepseek-ai/dsh-home-paths": "workspace:*",
-    "@deepseek-ai/schemastery": "workspace:~"
+    "@deepseek-ai/schemastery": "workspace:~",
+    "qrcode.react": "^4.2.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~"

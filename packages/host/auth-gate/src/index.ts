@@ -49,11 +49,14 @@ const DEFAULT_RUNTIME: Runtime = {
 }
 
 let runtime: Runtime = { ...DEFAULT_RUNTIME }
+let activeChannels: Record<string, ChannelConfig> = {}
 
 /* ── Identity types ─────────────────────────────────────────────────────── */
 
 /** Authenticated user derived from OAuth provider. */
 export interface AuthUser {
+  appId?: string
+  tenantKey?: string
   provider: string
   userId: string
   displayName?: string
@@ -286,6 +289,9 @@ function userFromHeaders(headers: IdentityHeaders): AuthUser | undefined {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(json, 'base64url').toString())
     if (!isAuthUser(parsed) || !isFreshIssue(parsed.issuedAt)) return undefined
+    const channel = activeChannels[parsed.provider]
+    if (runtime.enforcing && (!channel?.enabled || (channel.preset === 'feishu'
+      && (parsed.appId !== channel.appId || !parsed.tenantKey)))) return undefined
     return parsed
   } catch {
     return undefined
@@ -313,8 +319,104 @@ function identityOf(request: IncomingMessage): GateIdentity | undefined {
  * A Host that mounts no gate names nobody, which is the single-user answer.
  */
 export class AuthIdentity extends Service {
-  /** @param ctx - owning Host plugin Context. */
-  constructor(ctx: Context) {
+  claimSignedUser?: (user: GateIdentity) => void
+  claimedTenant?: (provider: string, app: string, owner: string) => string | undefined
+
+  /**
+   * @param app - configured application.
+   * @param owner - application-scoped open ID.
+   * @returns the organization verified at sign-in, if uniquely bound.
+   */
+  replyTenant(app: string, owner: string): string | undefined {
+    const matches = Object.entries(this.channels).filter(([, item]) => item.enabled && item.preset === 'feishu' && item.appId === app)
+    const match = matches[0]
+    return matches.length === 1 && match !== undefined ? this.claimedTenant?.(match[0], app, owner) : undefined
+  }
+  /** The tenant plugin resolves previously claimed roots for background work without a request. */
+  claimedRoot?: (provider: string, userId: string, onClaim?: (root: string) => void) => string | undefined
+
+  /**
+   * Find a previously claimed tenant directory without creating a claim from unverified input.
+   * @param app - OAuth application of a background task.
+   * @param userId - provider-issued account ID.
+   * @param onClaim - Start background work inside the verified member context.
+   * @returns a private working directory only for an enabled, uniquely matched Feishu channel.
+   */
+  replyRoot(app: string, userId: string, onClaim?: (root: string) => void): string | undefined {
+    const channels = Object.entries(this.channels).filter(([, item]) => item.enabled && item.preset === 'feishu' && item.appId === app)
+    const channel = channels[0]
+    if (!channel || channels.length !== 1) return undefined
+    if (this.claimedTenant && !this.replyTenant(app, userId)) return undefined
+    return this.claimedRoot?.(channel[0], userId, onClaim)
+  }
+
+  /** The tenant plugin checks the active user and the session directory together. */
+  replyUser?: (cwd: string) => GateIdentity | undefined
+
+  /**
+   * Resolve the operator of a private Web knowledge session under the same OAuth app.
+   * @param app - application used by the account profiles.
+   * @param cwd - original session directory.
+   * @returns an open ID only inside the current tenant's private space.
+   */
+  knowledgeOwner(app: string, cwd: string): string | undefined {
+    const user = this.replyUser?.(cwd)
+    if (!user) return undefined
+    if (this.claimedTenant && (user.appId !== app || !user.tenantKey
+      || this.replyTenant(app, user.userId) !== user.tenantKey)) return undefined
+    const channel = this.channels[user.provider]
+    if (!channel?.enabled || channel.preset !== 'feishu' || channel.appId !== app || !this.replyRoot(app, user.userId)) return undefined
+    return user.userId
+  }
+
+  private readonly enrollments = new Map<string, (owner: string, request: unknown) => Promise<unknown>>()
+
+  /**
+   * Allow a signed-in Feishu user to request an account in one application.
+   * @param app - OAuth app enabled for self-service.
+   * @param enroll - handler receiving the signed identity separately from untrusted input.
+   * @returns registration disposer.
+   */
+  registerEnrollment(app: string, enroll: (owner: string, request: unknown) => Promise<unknown>): () => void {
+    if (this.enrollments.has(app)) throw new Error('Duplicate reply enrollment')
+    this.enrollments.set(app, enroll)
+    return () => { this.enrollments.delete(app) }
+  }
+
+  private readonly personal = new Map<string, (request: unknown) => Promise<unknown>>()
+
+  /**
+   * Bind one settings handler to an application-scoped OAuth identity.
+   * @param app - Feishu application.
+   * @param owner - verified open ID.
+   * @param handle - feature request handler.
+   * @returns registration disposer.
+   */
+  registerReply(app: string, owner: string, handle: (request: unknown) => Promise<unknown>): () => void {
+    const key = JSON.stringify([app, owner])
+    if (this.personal.has(key)) throw new Error('Duplicate personal reply account')
+    this.personal.set(key, handle)
+    return () => { this.personal.delete(key) }
+  }
+
+  /**
+   * Look up the private reply handler for a signed-in account.
+   * @param app - server-configured OAuth app.
+   * @param owner - signed identity.
+   * @returns the current user's handler, if mounted.
+   */
+  replyFor(app: string, owner: string): ((request: unknown) => Promise<unknown>) | undefined {
+    const handle = this.personal.get(JSON.stringify([app, owner]))
+    const enroll = this.enrollments.get(app)
+    return handle ?? (enroll && this.replyRoot(app, owner) ? input => enroll(owner, input) : undefined)
+  }
+
+
+  /**
+   * @param ctx - owning Host plugin Context.
+   * @param channels - enabled OAuth channels.
+   */
+  constructor(ctx: Context, private readonly channels: Record<string, ChannelConfig> = {}) {
     super(ctx, 'authIdentity')
   }
 
@@ -410,13 +512,17 @@ type BuiltinPreset = keyof typeof OAUTH2_PRESETS
 
 /** One configured login channel. */
 interface ChannelConfig {
+  /** Provider whose OAuth protocol and identity claims the channel uses. */
   preset: BuiltinPreset
+  /** Whether this channel accepts login requests. */
   enabled: boolean
+  /** Provider application that issued the user identifier. */
   appId: string
   /** Inline secret (typically an env reference from `cordis.yml`). */
   appSecret?: string
   /** Credential ref name resolved through `ctx.credentials`. */
   appSecretRef?: string
+  /** Callback registered with the identity provider. */
   redirectUri: string
   /** Override the preset's authorize endpoint for a private or self-hosted identity provider. */
   authorizeUrl?: string
@@ -541,12 +647,11 @@ async function exchangeCode(
     headers: { 'content-type': useJson ? 'application/json; charset=utf-8' : 'application/x-www-form-urlencoded' },
     signal: AbortSignal.timeout(runtime.oauthHttpTimeoutMs),
   })
+  if (!res.ok) throw new Error('Token exchange failed')
   const data = await res.json() as Record<string, unknown>
   const errCode = data.code
   if (typeof errCode === 'number' && errCode !== 0) {
-    const reason = [data.error_description, data.error, data.msg]
-      .find((value): value is string => typeof value === 'string')
-    throw new Error(`token exchange failed: ${reason ?? ''}`)
+    throw new Error('Token exchange failed')
   }
   const token = data.access_token ?? data.user_access_token
   if (typeof token !== 'string' || !token) throw new Error('token exchange returned no access_token')
@@ -558,9 +663,10 @@ async function fetchUserInfo(preset: OAuth2Preset, token: string): Promise<Recor
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(runtime.oauthHttpTimeoutMs),
   })
-  const data = await res.json() as { code?: number; data?: Record<string, string>; msg?: string; error?: string }
+  if (!res.ok) throw new Error('Identity lookup failed')
+  const data = await res.json() as { code?: number; data?: Record<string, string> }
   if (typeof data.code === 'number' && data.code !== 0) {
-    throw new Error(`userinfo failed: ${data.msg ?? data.error ?? ''}`)
+    throw new Error('Identity lookup failed')
   }
   const nested = data.data
   if (nested && typeof nested === 'object' && !Array.isArray(nested)) return nested
@@ -676,7 +782,9 @@ function beginLogin(channels: Record<string, ChannelConfig>, channelId: string, 
   url.searchParams.set('scope', preset.scope)
   url.searchParams.set('state', state)
   if (channel.preset === 'wechat-scan') url.searchParams.set('appid', channel.appId)
-  res.writeHead(302, { location: url.toString() })
+  const secure = isSecureRequest(req) ? '; Secure' : ''
+  res.writeHead(302, { location: url.toString(), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+    'set-cookie': `dsh_oauth_state=${state}; Path=/auth/callback; HttpOnly; SameSite=Lax${secure}; Max-Age=${Math.ceil(runtime.stateTtlMs / 1000)}` })
   res.end()
 }
 
@@ -696,15 +804,14 @@ async function callbackHandler(
   const code = url.searchParams.get('code')
   const state = url.searchParams.get('state')
   if (!code) {
-    ctx.logger.error('auth-gate callback: provider returned no code', { error: url.searchParams.get('error') })
+    ctx.logger.error('auth-gate callback: provider returned no code')
     renderLoginRetry(res, 400, '登录被取消或未返回结果，请重新登录。 · The provider returned no sign-in result. Start again.', channels)
     return
   }
   pruneExpiredStates()
   const pending = state ? pendingStates.get(state) : undefined
-  if (!pending || pending.channelId !== channelId) {
+  if (!pending || pending.channelId !== channelId || parseCookies(req.headers).dsh_oauth_state !== state) {
     ctx.logger.error('auth-gate callback: invalid or expired state', {
-      state,
       hasPending: !!pending,
       pendingChannelId: pending?.channelId,
       requestChannelId: channelId,
@@ -726,6 +833,11 @@ async function callbackHandler(
       return
     }
     user.provider = channelId
+    if (channel.preset === 'feishu') {
+      if (typeof raw.tenant_key !== 'string' || !raw.tenant_key || !/^ou_[\w-]+$/u.test(user.userId)) throw new Error('Missing Feishu identity')
+      user.appId = channel.appId
+      user.tenantKey = raw.tenant_key
+    }
     setIdentityCookie(req, res, user)
     // Hand the browser to /auth/complete on the authority and scheme it arrived
     // on, so a proxy, a LAN address, or a hostname never strands the return leg
@@ -739,11 +851,8 @@ async function callbackHandler(
       'referrer-policy': 'no-referrer',
     })
     res.end()
-  } catch (error) {
-    // The provider exchange, the app-secret lookup, or a configured URL this
-    // handler cannot repair failed here. The detail reaches the log, not the
-    // browser: a provider error body can carry the app id and redirect target.
-    ctx.logger.error('auth-gate callback: OAuth exchange failed', { channelId, error })
+  } catch {
+    ctx.logger.error('auth-gate callback: OAuth exchange failed', { channelId })
     renderLoginRetry(res, 500, '登录未完成，请稍后重试。 · Sign-in did not complete. Try again shortly.', channels)
   }
 }
@@ -850,6 +959,7 @@ export const Config: z<Config> = z.object({
  */
 export function apply(ctx: Context, config: Config): void {
   const channels: Record<string, ChannelConfig> = config.channels
+  activeChannels = channels
   runtime = {
     adminUsers: config.adminUsers.map(s => s.trim().toLowerCase()).filter(Boolean),
     identitySecret: config.identitySecret,
@@ -864,6 +974,7 @@ export function apply(ctx: Context, config: Config): void {
   // configuration's pending OAuth states, cookie key, or admin allowlist.
   ctx.effect(() => () => {
     pendingStates.clear()
+    activeChannels = {}
     identityKeyCache = undefined
     runtime = { ...DEFAULT_RUNTIME }
   }, 'auth-gate: request state')
@@ -874,7 +985,7 @@ export function apply(ctx: Context, config: Config): void {
 
   // Publish request identity on the seam other plugins read, so they never
   // reach into this plugin's cookie format or allowlist themselves.
-  new AuthIdentity(ctx)
+  const identity = new AuthIdentity(ctx, channels)
 
   // `admit` reads Connection's authentication provider from the calling scope:
   // the gate inspects the entry URL ahead of the index response, so this scope
@@ -917,6 +1028,35 @@ export function apply(ctx: Context, config: Config): void {
       }
       return next()
     })
+
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/im-reply', handler: async (req, res) => {
+      res.setHeader('cache-control', 'no-store')
+      const user = identityOf(req)
+      if (!user) { res.writeHead(401).end(); return }
+      const channel = channels[user.provider]
+      if (req.method !== 'POST' || !req.headers.origin || req.headers.origin !== requestOrigin(req)
+        || req.headers['content-type'] !== 'application/json') { res.writeHead(403).end(); return }
+      try {
+        if (!channel?.enabled || channel.preset !== 'feishu') { res.writeHead(403).end(); return }
+        identity.claimSignedUser?.(user)
+        if (identity.claimedTenant && identity.replyTenant(channel.appId, user.userId) !== user.tenantKey) {
+          res.writeHead(401).end(); return
+        }
+        const handle = identity.replyFor(channel.appId, user.userId)
+        if (!handle) { res.writeHead(403).end(); return }
+        let body = ''
+        req.setEncoding('utf8')
+        for await (const chunk of req) {
+          body += String(chunk)
+          if (body.length > 16384) { res.writeHead(413).end(); return }
+        }
+        const response = await handle(JSON.parse(body))
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response))
+      } catch (error) {
+        sctx.logger.warn('Personal reply request failed: %s', error instanceof Error ? error.name : 'unknown')
+        res.writeHead(400).end()
+      }
+    } }))
 
     // /auth/me — return current user info from identity cookie.
     sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/me', handler: (req, res) => {

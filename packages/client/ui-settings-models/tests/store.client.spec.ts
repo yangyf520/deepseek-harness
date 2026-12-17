@@ -131,7 +131,7 @@ function api(overrides: {
       : remoteFail(response.result.error.message)
   }
   const face = {
-    session: { modelCatalog: async () => remoteOk({ groups: overrides.accountAvailable
+    session: { modelCatalog: async () => remoteOk({ default: { provider: 'deepseek-account', model: 'deepseek-flash' }, groups: overrides.accountAvailable
       ? [{ id: 'deepseek-account', models: [{ id: 'deepseek-flash' }] }] : [] }) },
     llm: {
       listProviders: () => mapProviderBatch(rows => rows
@@ -164,6 +164,20 @@ function api(overrides: {
 }
 
 describe('ModelsSettingsStore', () => {
+  it('shows the shared model without requesting credentials for a restricted member', async () => {
+    const { ctx, mirror, seenRefs } = api({
+      accountAvailable: true,
+      describeSettings: async () => ({ ok: false, error: new RemoteError('settings/restricted', 'restricted', {}) }),
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    expect(store.store.getSnapshot()).toMatchObject({
+      status: 'ready', writable: false, rows: [],
+      sharedModel: { provider: 'deepseek-account', model: 'deepseek-flash', available: true },
+    })
+    expect(seenRefs).toEqual([])
+  })
+
   it('describes native variables without exposing secret values and respects the 64-reference limit', async () => {
     const providers = Array.from({ length: 65 }, (_, index) => ({
       provider: `fixture-${index}`, displayName: 'fixture', settingsNs: 'llm-pi-ai', settingsPath: ['providers', `fixture-${index}`], active: false,

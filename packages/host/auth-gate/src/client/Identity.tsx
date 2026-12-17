@@ -4,15 +4,18 @@
  * Reads the Host's `/auth/me` route (identity cookie) once at boot;
  * consumers re-read by reloading the page (sign-in and sign-out navigate).
  */
-import { useRef, useState } from 'react'
+import { divided, note, section, SettingsCard, SettingsTab } from './SettingsTab.tsx'
+import { replyEn, ReplySettings, replyZh } from './ReplySettings.tsx'
+import { useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { IconCloseOutlineRegular, IconUserOutlineMedium, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconMailUnreadOutlineRegular, IconCloseOutlineRegular, IconUserOutlineMedium, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 /** Copy for the auth gate's launcher and 用户管理 settings section. */
 export const zh = {
-  'nav': '系统设置',
+  ...replyZh,
+  'nav': '个人设置',
   'loading': '加载中…',
   'unavailable': '无法读取用户信息',
   'displayName': '中文姓名',
@@ -26,11 +29,13 @@ export const zh = {
   'signOut': '退出登录',
   'close': '关闭',
   'infoTab': '用户信息',
+  'infoHint': '查看当前登录账号的个人资料和角色。',
 } as const
 
 /** Mirrored English vocabulary. */
 export const en: Record<keyof typeof zh, string> = {
-  'nav': 'System settings',
+  ...replyEn,
+  'nav': 'Personal settings',
   'loading': 'Loading…',
   'unavailable': 'User information unavailable',
   'displayName': 'Chinese name',
@@ -44,6 +49,7 @@ export const en: Record<keyof typeof zh, string> = {
   'signOut': 'Sign out',
   'close': 'Close',
   'infoTab': 'User information',
+  'infoHint': 'View your profile and account role.',
 }
 
 /** Dictionary keys of the `settings.identity` namespace. */
@@ -113,52 +119,6 @@ export function createIdentitySource(): IdentitySource {
     },
   }
 }
-
-const stroke = '0.5px solid var(--dsw-alias-border-l2,#2a2f36)'
-
-/** 16px person glyph for the 用户信息 nav cell.
- * @param props - glyph edge.
- * @returns the icon element.
- */
-function PersonGlyph({ size }: { size: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-      <circle cx="8" cy="5" r="3" stroke="currentColor" strokeWidth="1.4" />
-      <path d="M2.5 14c.7-2.6 2.8-4 5.5-4s4.8 1.4 5.5 4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-/**
- * One label/value line; empty and absent values render nothing.
- * @param label - localized row name.
- * @param value - identity claim to display verbatim.
- * @returns the row element, or null when the claim is absent.
- */
-function Row({ label, value }: { label: string; value: string | undefined }) {
-  if (value === undefined || value === '') return null
-  return (
-    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 16, padding: '10px 0', borderBottom: stroke }}>
-      <span style={{ color: 'var(--dsw-alias-label-tertiary,#8b95a1)', flex: 'none', fontSize: 13 }}>{label}</span>
-      <span style={{ wordBreak: 'break-all', textAlign: 'right', fontSize: 13 }}>{value}</span>
-    </div>
-  )
-}
-
-/** Compact action button under the options area.
- * @param props - label, click command, and the destructive tint.
- * @returns the action button.
- */
-function Action({ label, onClick, danger = false }: { label: string; onClick: () => void; danger?: boolean }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      style={{ padding: '6px 14px', borderRadius: 'var(--dsw-radius-md,12px)', border: danger ? '0.5px solid #5a2f34' : stroke, background: 'transparent', color: danger ? '#e57a82' : 'inherit', cursor: 'pointer', fontSize: 13, fontFamily: 'inherit' }}
-    >{label}</button>
-  )
-}
-
 /** Panel props; copy arrives through the plugin's bound dictionary. */
 export interface IdentityPanelProps {
   /** `settings.identity` dictionary binder. */
@@ -183,29 +143,39 @@ export interface IdentityPanelProps {
 export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps): ReactNode {
   const panel = useRef<HTMLDivElement>(null)
   useModalLayer(panel, true, onClose)
+  const narrow = useSyncExternalStore(watchWidth, compact)
   const [activeId, setActiveId] = useState('info')
   const role = (value: IdentityUser | undefined): string | undefined =>
     value?.role === 'admin' ? t('roleAdmin') : value?.role === 'member' ? t('roleMember') : undefined
   const providerLabel = (value: IdentityUser | undefined): string | undefined =>
     value?.provider === undefined ? undefined : value.provider === 'feishu' ? t('providerFeishu') : value.provider
+  const fields = [
+    [t('account'), user?.userId],
+    [t('englishName'), user?.englishName],
+    [t('displayName'), user?.displayName],
+    [t('role'), role(user)],
+    [t('loginType'), providerLabel(user)],
+  ].filter(([, value]) => value)
   const infoBody: ReactNode = (
-    <div style={{ fontSize: 14, lineHeight: '22px', color: 'var(--dsw-alias-label-primary,#e8eaed)' }}>
-      {failed && user === undefined && (
-        <div role="status" style={{ padding: '10px 0', fontSize: 13, color: 'var(--dsw-alias-label-tertiary,#8b95a1)' }}>{t('unavailable')}</div>
-      )}
-      <Row label={t('account')} value={user?.userId} />
-      <Row label={t('englishName')} value={user?.englishName} />
-      <Row label={t('displayName')} value={user?.displayName} />
-      <Row label={t('role')} value={role(user)} />
-      <Row label={t('loginType')} value={providerLabel(user)} />
-      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 16 }}>
-        <Action label={t('signOut')} onClick={() => { globalThis.location.href = '/auth/logout' }} danger />
-      </div>
-    </div>
+    <SettingsTab title={t('infoTab')} hint={t('infoHint')} action={
+      <Button variant="outline" size="sm" style={{ color: 'var(--dsw-alias-label-error)' }}
+        onClick={() => { globalThis.location.href = '/auth/logout' }}>{t('signOut')}</Button>
+    }>
+      {!user && <div role="status" style={note}>{t(failed ? 'unavailable' : 'loading')}</div>}
+      {fields.length > 0 && <SettingsCard>
+        {fields.map(([label, value], index) => <div key={label} style={{ ...(index ? divided : section),
+          gridTemplateColumns: 'auto minmax(0,1fr)', alignItems: 'baseline' }}>
+          <span>{label}</span>
+          <span style={{ textAlign: 'right', ...note }}>{value}</span>
+        </div>)}
+      </SettingsCard>}
+    </SettingsTab>
   )
   /** Nav rail entries; one entry per future settings tab. */
-  const infoTab = { id: 'info', label: t('infoTab'), glyph: <PersonGlyph size={16} />, body: infoBody }
-  const tabs: readonly { id: string; label: string; glyph: ReactNode; body: ReactNode }[] = [infoTab]
+  const infoTab = { id: 'info', label: t('infoTab'), glyph: <IconUserOutlineMedium size={16} />, body: infoBody }
+  const tabs: readonly { id: string; label: string; glyph: ReactNode; body: ReactNode }[] = [
+    infoTab, ...user ? [{ id: 'reply', label: t('reply'), glyph: <IconMailUnreadOutlineRegular size={16} />, body: <ReplySettings t={t} /> }] : [],
+  ]
   const active = tabs.find(tab => tab.id === activeId) ?? infoTab
   return createPortal(
     <div style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }} role="presentation">
@@ -218,10 +188,10 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
         aria-label={t('nav')}
         style={{
           position: 'relative', zIndex: 1, display: 'grid', boxSizing: 'border-box',
-          gridTemplateColumns: '188px minmax(0,1fr)', gridTemplateRows: 'auto minmax(0,1fr)',
-          gridTemplateAreas: "'title header' 'nav options'",
-          width: 800, height: 'min(800px, calc(100vh - 48px))', maxWidth: 'calc(100vw - 48px)',
-          borderRadius: 'var(--dsw-radius-panel,16px)', overflow: 'hidden',
+          gridTemplateColumns: narrow ? '1fr auto' : '212px minmax(0,1fr)', gridTemplateRows: narrow ? 'auto auto minmax(0,1fr)' : 'auto minmax(0,1fr)',
+          gridTemplateAreas: narrow ? "'title header' 'nav nav' 'options options'" : "'title header' 'nav options'",
+          width: narrow ? '100%' : 824, height: narrow ? '100%' : 'min(800px, calc(100vh - 48px))', maxWidth: narrow ? '100%' : 'calc(100vw - 48px)',
+          borderRadius: narrow ? 0 : 'var(--dsw-radius-panel,16px)', overflow: 'hidden',
           background: 'var(--dsw-alias-bg-layer-2,#22272e)', boxShadow: 'var(--dsw-elevation-prominent)',
         }}
       >
@@ -235,7 +205,7 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
           ><IconCloseOutlineRegular size={14} /></button>
         </div>
         <nav style={{ gridArea: 'nav', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', padding: '10px 12px 0' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minHeight: 0, overflowY: 'auto' }}>
+          <div style={{ display: 'flex', flexDirection: narrow ? 'row' : 'column', gap: 4, minHeight: 0, overflowY: 'auto' }}>
             {tabs.map(tab => (
               <button
                 key={tab.id}
@@ -256,7 +226,7 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
             ))}
           </div>
         </nav>
-        <div style={{ gridArea: 'options', minWidth: 0, minHeight: 0, padding: '0 24px 24px', overflowY: 'auto' }}>
+        <div style={{ gridArea: 'options', minWidth: 0, minHeight: 0, padding: narrow ? '8px 16px 16px' : '0 24px 24px', overflowY: 'auto' }}>
           {active.body}
         </div>
       </div>
@@ -317,4 +287,12 @@ export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps
       {open && <IdentityPanel t={t} user={user} failed={failed} onClose={() => { setOpen(false) }} />}
     </>
   )
+}
+
+const breakpoint = '(max-width: 767px)'
+function compact(): boolean { return globalThis.matchMedia(breakpoint).matches }
+function watchWidth(update: () => void): () => void {
+  const query = globalThis.matchMedia(breakpoint)
+  query.addEventListener('change', update)
+  return () => { query.removeEventListener('change', update) }
 }

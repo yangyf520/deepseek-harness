@@ -8,6 +8,7 @@
     "src"
   ],
   "references": [
+    { "path": "../../core/agent-default-model" },
     {
       "path": "../../../vendor/cordis"
     },
@@ -30,6 +31,9 @@
       "path": "../../core/tools"
     },
     {
+      "path": "../../host/auth-gate"
+    },
+    {
       "path": "../../interaction/commands"
     },
     {
@@ -39,10 +43,19 @@
       "path": "../../preset/agent-preset-registry"
     },
     {
-      "path": "../../subprocess/subprocess"
+      "path": "../../skill/skill"
+    },
+    {
+      "path": "../../skill/skill-filesystem"
     },
     {
       "path": "../../storage/storage-domain"
+    },
+    {
+      "path": "../../subprocess/subprocess"
+    },
+    {
+      "path": "../../tools/wiki-tools"
     },
     {
       "path": "../../util/brand"
