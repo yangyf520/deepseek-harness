@@ -31,7 +31,7 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
   const lifetime = new AbortController()
   const signal = lifetime.signal
   let prefs: Preferences = settings.get('owner') ?? {
-    enabled: false, scope: 'all', excluded: [], since: 0, owner, chat: '',
+    enabled: false, scope: 'selected', excluded: [], since: 0, owner, chat: '',
   }
   const botId = 'lark:' + app
   const bot = (status = ctx.im.status()) => status.bots.find(item => item.id === botId && item.status === Status.ONLINE)
@@ -55,8 +55,11 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
 
   async function verify(): Promise<boolean> {
     const auth = await lark.provider.authStatus(signal, 'identity')
+    if (auth.connected && auth.contacts === false) issue = { reason: 'optional', missing: ['contact:user:search'] }
+    if (auth.connected && auth.contacts && issue?.reason === 'optional') issue = undefined
     documents = auth.connected && auth.openId === owner && auth.documents === true
     account = auth.connected && auth.openId === owner && auth.replies !== false ? auth.userName || owner : ''
+    if (!account || issue?.missing.includes('contact:user:search')) choices = []
     return Boolean(account)
   }
 
@@ -172,6 +175,7 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
     const command = settingsRequest.parse(input)
     const action = command.action
     if (action !== 'disable' && action !== 'logout' && !root()) throw new Error('Missing personal space')
+    if (flow && (action === 'scope' || action === 'add' || action === 'remove')) throw new Error('Authorization in progress')
     if (action === 'documents') {
       if (flow) throw new Error('Authorization in progress')
       await verify()
@@ -209,10 +213,12 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
       await save({ ...prefs, scope: command.scope, since: Date.now() })
       await start()
     } else if (command.action === 'search') {
-      if (flow || !await verify()) throw new Error('Sign in first')
+      choices = []
+      if (flow || !await verify() || issue?.missing.includes('contact:user:search')) throw new Error('Sign in first')
       choices = await lark.contacts(command.query, signal)
     } else if (command.action === 'add' || command.action === 'remove') {
       if (command.scope === 'selected' && prefs.scope !== 'selected') throw new Error('Scope changed')
+      if (command.action === 'add' && !await verify()) throw new Error('Sign in first')
       const id = command.openId
       const contact = choices.find(item => item.openId === id)
       if (command.action === 'add' && !contact) throw new Error('Search again')
@@ -238,7 +244,7 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
       draftFailed, issue, enabled: prefs.enabled || Boolean(flow && flowEnables), running: config.enabled, account,
       pending: Boolean(flow), link, failed, documents,
       binding, bound: Boolean(prefs.chat), scope: prefs.scope === 'except' ? 'all' : prefs.scope, excluded: prefs.excluded,
-      degraded: rt.searchFailureNotified || Boolean(rt.lastCardFailure || rt.deliveryFailed),
+      degraded: rt.searchFailureNotified || Boolean(rt.syncFailed || rt.lastCardFailure || rt.deliveryFailed),
       contacts: prefs.scope === 'selected' ? [...selected.entries()].map(([, value]) => value) : [],
       results: action === 'search' ? choices : [],
     }

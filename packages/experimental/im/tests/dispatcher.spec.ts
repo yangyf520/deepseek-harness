@@ -2,14 +2,23 @@
  * The default dispatcher (`config.defaultDispatch`): the innermost `im/message` listener that hands every addressed,
  * otherwise unhandled message to one shared hosted session, with a chat header and per-chat bindings.
  */
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { Script } from 'node:vm'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
+import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { Satori, h } from '@deepseek-ai/cordis-plugin-im-core'
 import type { InboundMessage } from '@deepseek-ai/cordis-plugin-im-core'
 import { createTextMode, FakeAdapter } from '@deepseek-ai/cordis-plugin-im-core/src/testing.ts'
+import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ImChatKey, ImMessageKey, ImSourceId, type ImConfig, type ImMessageEvent, type ImOutcome } from '../src/api.ts'
 import { Config, DEFAULT_DISPATCHER_PROMPT } from '../src/config.ts'
-import { chatHeader, DISPATCHER_KEY, DISPATCHER_OWNER, ImDispatcher } from '../src/dispatcher.ts'
+import { PersonalDispatch, chatHeader, DISPATCHER_KEY, DISPATCHER_OWNER, ImDispatcher } from '../src/dispatcher.ts'
 import { ImError } from '../src/error.ts'
 import { ImService } from '../src/index.ts'
 import { boot, cleanRoots, COMPOSITION, insertions, type SessionsHarness } from './support/sessions-harness.ts'
@@ -33,14 +42,18 @@ interface Harness {
 const booted: Harness[] = []
 
 /** Boot the real IM service over the sessions harness, optionally with a dispatcher. */
-async function mount(dispatcher?: Record<string, unknown>): Promise<Harness> {
-  const base = await boot({ withoutStart: true, config: { sources: SOURCES, retryIntervalMs: 60_000 } })
+async function mount(
+  dispatcher?: Record<string, unknown>, personalDispatch?: ImConfig['personalDispatch'], pool?: SessionsHarness['pool'],
+): Promise<Harness> {
+  const sources = personalDispatch ? personalDispatch.map(route => directSource(route.source)) : SOURCES
+  const base = await boot({ ...pool && { pool }, withoutStart: true, config: { sources, retryIntervalMs: 60_000 } })
   const ctx = base.ctx
   await ctx.plugin(Satori)
   await ctx.plugin(FakeAdapter, { modes: { text: createTextMode() }, selfId: 'bot-user' })
   ctx.provide('attachments', { saveImages: async () => [] } as never)
   await ctx.plugin(ImService, Config({
-    sources: SOURCES, retryIntervalMs: 60_000, ...dispatcher === undefined ? {} : { defaultDispatch: dispatcher },
+    sources, ...personalDispatch && { personalDispatch }, retryIntervalMs: 60_000,
+    ...dispatcher === undefined ? {} : { defaultDispatch: dispatcher },
   }))
   const bot = ctx.bots.find(candidate => candidate instanceof FakeAdapter) as FakeAdapter
   const harness: Harness = { base, service: ctx.im, bot }
@@ -211,5 +224,272 @@ describe('chatHeader', () => {
   it('escapes the attributes it names', () => {
     const chat = { key: ImChatKey('fake:bot', 'a"b'), bot: 'fake:bot', ref: { id: 'a"b', type: 'group' as const }, source: ImSourceId('<s>') }
     expect(chatHeader(chat)).toBe('<im-chat key="fake:bot|a&quot;b" source="&lt;s&gt;" type="group" />')
+  })
+})
+
+const directSource = (id: string) => ({
+  id, bot: 'fake:bot', users: ['user-' + id], chats: ['dm-' + id], directOnly: true, writable: true, store: 'addressed' as const,
+})
+const personalSources = ['a', 'b'].map(directSource)
+const routes = personalSources.map(({ id }) => ({ ...DISPATCHER, source: id, restrict: { allow: ['im_reply'] } }))
+
+function scriptCalls(base: SessionsHarness, names: string[], argumentsFor: (name: string) => object) {
+  let step = 0
+  vi.spyOn(base.model, 'stream').mockImplementation(async function* (options) {
+    base.model.requests.push(options)
+    const name = names[step++]
+    if (name) {
+      const id = ToolCallId(`call-${step}`)
+      const args = JSON.stringify(argumentsFor(name))
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } }
+    }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })
+}
+
+describe('personal dispatch', () => {
+  it('isolates twelve simultaneous direct requests across employees', async () => {
+    const tasks = Array.from({ length: 12 }, (_, i) => ({ ...routes[0]!, source: `staff-${i}` }))
+    const { base, bot, service } = await mount(undefined, tasks)
+    const release = base.model.gate()
+    try {
+      await Promise.all(tasks.map(({ source }) => deliver(bot, inbound(`task-${source}!`, {
+        chat: { id: 'dm-' + source, type: 'direct' }, sender: { id: 'user-' + source },
+      }))))
+      await vi.waitFor(() => { expect(base.model.requests).toHaveLength(tasks.length) }, { timeout: 5000 })
+      const records = service.sessions.list({ owner: DISPATCHER_OWNER })
+      expect(new Set(records.map(item => item.sessionId)).size).toBe(tasks.length)
+      for (const record of records) {
+        const messages = JSON.stringify(await insertions(base, record.sessionId))
+        const source = record.bindings[0]!.chat.split('dm-')[1]!
+        expect(messages.match(/task-staff-\d+!/gu)).toEqual([`task-${source}!`])
+      }
+    } finally {
+      release()
+    }
+  }, 10000)
+
+  it.each(['ready', 'removed', 'restart'])('gates approved operations through review (%s)', async (mode) => {
+    const allow = ['create_account', 'inspect_account', 'audit_account', 'im_reply']
+    const verification = { mutations: ['create_account'], acceptance: 'inspect_account', review: 'audit_account', maxAttempts: 2 }
+    const { base, service, bot } = await mount(undefined, [{ ...routes[0]!, restrict: { allow }, verification }])
+    await base.ctx.plugin(ApprovalService)
+    const executed: string[] = []
+    const register = (harness: SessionsHarness) => allow.slice(0, 3).map(name => harness.ctx.tools.register({
+      name, description: name, parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'object', properties: { passed: { type: 'boolean' }, approved: { type: 'boolean' } } },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      execute: async () => {
+        executed.push(name)
+        return { passed: name === 'inspect_account', approved: name === 'audit_account' }
+      },
+    }))
+    const remove = register(base)
+    const send = vi.spyOn(service, 'send')
+    scriptCalls(base, mode === 'ready' ? allow : allow.slice(0, 1),
+      name => name === 'im_reply' ? { message: '1', text: '测试账号已复核' } : {})
+    await deliver(bot, inbound('run', { chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-a' } }))
+    await vi.waitFor(() => { expect(send).toHaveBeenCalled() })
+    const [key, , options] = send.mock.calls[0]!
+    expect(key).toBe(ImChatKey('fake:bot', 'dm-a'))
+    expect(options?.operationId).toMatch(/^personal-approval:/)
+    const data = options!.operationId!.split(':')[1]!
+    expect(executed).toEqual([])
+    if (mode === 'removed') remove[2]!()
+    base.ctx.emit('im/button', { id: 'allow:' + data, data, user: { id: 'user-a' }, chat: service.chat(key) } as never)
+    if (mode === 'removed') {
+      await vi.waitFor(() => { expect(JSON.stringify(base.model.requests[1])).toContain('已阻止变更') })
+      expect(executed).toEqual([])
+      return
+    }
+    if (mode === 'restart') {
+      await vi.waitFor(() => { expect(base.model.requests).toHaveLength(2) })
+      expect(executed).toEqual(['create_account'])
+      await base.ctx.fiber.dispose()
+      const resumed = await mount(undefined, [{ ...routes[0]!, model: 'changed', restrict: { allow }, verification }], base.pool)
+      register(resumed.base)
+      await deliver(resumed.bot, inbound('resume', { chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-a' } }))
+      await vi.waitFor(() => { expect(resumed.base.model.requests).toHaveLength(1) })
+      const record = resumed.service.sessions.list({ owner: DISPATCHER_OWNER }).find(item => item.composition.model === 'changed')!
+      const agent = await resumed.service.sessions.agent(record.key)
+      const blocked = await executeToolFixture(resumed.base.ctx, {
+        agent, name: 'create_account', callId: ToolCallId('retry'), arguments: {}, signal: new AbortController().signal,
+      })
+      expect(JSON.stringify(blocked.content)).toContain('先前变更结果待核实')
+      expect(executed).toEqual(['create_account'])
+      return
+    }
+    await vi.waitFor(() => { expect(executed).toEqual(allow.slice(0, 3)) })
+    await vi.waitFor(() => { expect(bot.sentPayloads().map(item => bot.payloadText(item)).join('')).toContain('测试账号已复核') })
+    expect(JSON.stringify(base.model.requests[3])).toContain('approved')
+  })
+
+  it.each(['repair', 'feature'])('reads a temporary module, approves the edit, tests and reviews it (%s)', async (task) => {
+    const allow = ['read', 'edit', 'test_module', 'review_diff', 'im_reply']
+    const verification = { mutations: ['edit'], acceptance: 'test_module', review: 'review_diff', maxAttempts: 2 }
+    const { base, service, bot } = await mount(undefined, [{ ...routes[0]!, restrict: { allow }, verification }])
+    const { ctx, root } = base
+    await ctx.plugin(LocalFileSystem, { cwd: root })
+    await ctx.plugin(WorkingDirectory, { defaultDirectory: root })
+    await ctx.plugin(ToolFs, { read: true, edit: true, write: false, readImage: false, applyPatch: false })
+    await ctx.plugin(ApprovalService)
+    const file = join(root, 'total.js')
+    const feature = task === 'feature'
+    const original = feature ? '(price, count) => price * count' : '(price, count) => price + count'
+    const fixed = feature ? '(price, count, discount = 0) => price * count - discount' : '(price, count) => price * count'
+    const question = feature ? '总价新增可选优惠金额，未传时保持原价。' : '修复商品总价计算，并验证零数量。'
+    const summary = feature ? '已支持可选优惠金额并验证原价。' : '已修复并通过两个用例'
+    await writeFile(file, original)
+    const outcomes: boolean[] = []
+    for (const name of ['test_module', 'review_diff']) {
+      ctx.tools.register({
+        name, description: name, parameters: { type: 'object', properties: {} },
+        output: {
+          schema: { type: 'object', properties: { passed: { type: 'boolean' }, approved: { type: 'boolean' } } },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+        },
+        execute: async () => {
+          const source = await readFile(file, 'utf8')
+          const approved = source === fixed
+          const example = feature ? '(7, 3, 5) === 16' : '(7, 0) === 0'
+          const passed = approved && new Script(`(${source})(7, 3) === 21 && (${source})${example}`).runInNewContext() === true
+          outcomes.push(name === 'test_module' ? passed : approved)
+          return { passed, approved }
+        },
+      })
+    }
+    const send = vi.spyOn(service, 'send')
+    scriptCalls(base, allow, (name) => {
+      if (name === 'read') return { file_path: file }
+      if (name === 'edit') return { file_path: file, old_string: original, new_string: fixed }
+      if (name === 'im_reply') return { message: '1', text: summary }
+      return {}
+    })
+    await deliver(bot, inbound('fix', {
+      chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-a' }, content: h('message', h.text(question)),
+    }))
+    await vi.waitFor(() => { expect(send).toHaveBeenCalled() }, { timeout: 3000 })
+    expect(JSON.stringify(base.model.requests[1])).toContain(original)
+    expect(await readFile(file, 'utf8')).toBe(original)
+    const [key, , options] = send.mock.calls[0]!
+    expect(options?.operationId).toMatch(/^personal-approval:/)
+    const data = options!.operationId!.split(':')[1]!
+    ctx.emit('im/button', { id: 'allow:' + data, data, user: { id: 'user-a' }, chat: service.chat(key) } as never)
+    await vi.waitFor(() => { expect(outcomes).toEqual([true, true]) }, { timeout: 3000 })
+    expect(await readFile(file, 'utf8')).toBe(fixed)
+    await vi.waitFor(() => { expect(bot.sentPayloads().map(item => bot.payloadText(item)).join('')).toContain(summary) })
+  })
+
+  it('binds saved browser addresses to one employee and keeps actions out of a read-only session', async () => {
+    const browser = { origins: ['https://oa.example'], executablePath: '/bin/chrome' }
+    const restrict = { allow: ['im_reply', 'personal_open', 'personal_page'] }
+    const { base, service, bot } = await mount(undefined, routes.map(route => ({ ...route, restrict, browser })))
+    const post = async (user: string, id: string, text: string) => {
+      await deliver(bot, inbound(id, {
+        chat: { id: 'dm-' + user, type: 'direct' }, sender: { id: 'user-' + user }, content: h('message', h.text(text)),
+      }))
+      await outcomeOf(service, id)
+    }
+    await post('a', 'password', '登录管理员，密码：demo-only')
+    await post('a', 'multiline', 'https://oa.example/\nadmin\nDemo!234567')
+    expect(base.model.requests).toHaveLength(0)
+    expect(service.sessions.list({ owner: DISPATCHER_OWNER })).toHaveLength(0)
+    await post('a', 'remember', '记住地址 OA https://oa.example/login')
+    await post('a', 'visit', '打开 OA')
+    await post('b', 'other', '打开 OA')
+    await vi.waitFor(() => { expect(base.model.requests).toHaveLength(2) })
+    for (const req of base.model.requests) expect(req.tools?.map(tool => tool.name).sort()).toEqual(restrict.allow)
+    const records = service.sessions.list({ owner: DISPATCHER_OWNER })
+    for (const record of records) {
+      const agent = await service.sessions.agent(record.key)
+      const prompt = renderPrompt(await base.ctx.systemPrompt.assemble({ agent }))
+      expect(prompt.includes('（OA）')).toBe(record.bindings[0]?.chat.endsWith('dm-a'))
+    }
+    await post('a', 'forget', '忘记地址 OA')
+    expect(service.sessions.list({ owner: DISPATCHER_OWNER }).every(item => !item.meta?.bookmarks)).toBe(true)
+  })
+
+  it('remembers only an explicit style in the owner session and clears it on request', async () => {
+    const { base, service, bot } = await mount(undefined, routes)
+    const post = async (id: string, text: string) => {
+      await deliver(bot, inbound(id, {
+        chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-a' }, content: h('message', h.text(text)),
+      }))
+      await outcomeOf(service, id)
+    }
+    await post('style', '回复风格：详细')
+    expect(base.model.requests).toHaveLength(0)
+    await post('question', '查询')
+    await vi.waitFor(() => { expect(JSON.stringify(base.model.requests)).toContain('用户偏好详细回复') })
+    await post('clear', '回复风格：默认')
+    expect(service.sessions.list({ owner: DISPATCHER_OWNER })[0]?.meta).toBeUndefined()
+  })
+
+  it('rejects missing role grants and unverified operations', () => {
+    const sessions = { ensure: vi.fn(), get: vi.fn(), of: vi.fn(), deliveredTo: vi.fn() }
+    const task = { ...routes[0]!, role: 'ops', restrict: { allow: ['im_reply', 'write'] } }
+    const create = (ops: string[]) => new PersonalDispatch(Config({
+      sources: personalSources, personalRoles: { ops }, personalDispatch: [task],
+    }), sessions)
+    expect(() => create(['im_reply'])).toThrow('role')
+    expect(() => create(task.restrict.allow)).toThrow('verification')
+  })
+
+  it('keeps task sessions and their writable chats separate and rejects revoked records', async () => {
+    const { base, service, bot } = await mount(undefined, routes)
+    for (const id of ['a', 'b']) {
+      await deliver(bot, inbound('task-' + id, { chat: { id: 'dm-' + id, type: 'direct' }, sender: { id: 'user-' + id } }))
+      expect(await outcomeOf(service, 'task-' + id)).toMatchObject({ kind: 'handled' })
+    }
+    await vi.waitFor(() => { expect(base.model.requests).toHaveLength(2) })
+    for (const request of base.model.requests) expect(request.tools?.map(tool => tool.name)).toEqual(['im_reply'])
+    const records = service.sessions.list({ owner: DISPATCHER_OWNER })
+    expect(records).toHaveLength(2)
+    expect(service.sessions.get(DISPATCHER_KEY)).toBeUndefined()
+    const disabled = new PersonalDispatch(Config({}), service.sessions)
+    for (const record of records) {
+      expect(record.bindings).toHaveLength(1)
+      const id = record.bindings[0]!.chat.slice(-1)
+      const messages = await insertions(base, record.sessionId)
+      expect(JSON.stringify(messages)).toContain('hello task-' + id)
+      expect(JSON.stringify(messages)).not.toContain('hello task-' + (id === 'a' ? 'b' : 'a'))
+      expect(record.composition.restrict?.allow).toEqual(['im_reply'])
+      expect(() => disabled.check(record)).toThrow('no longer authorized')
+      const agent = await service.sessions.agent(record.key)
+      expect(base.ctx.tools.get('im_reply', agent)).toBeDefined()
+      expect(base.ctx.tools.get('im_send', agent)).toBeUndefined()
+      expect(renderPrompt(await base.ctx.systemPrompt.assemble({ agent }))).toContain('执行后核对实际结果')
+      const remove = agent.ctx.tools.register(base.ctx.tools.get('im_send')!)
+      const blocked = await executeToolFixture(base.ctx, {
+        agent, name: 'im_send', callId: ToolCallId('blocked'), arguments: {}, signal: new AbortController().signal,
+      })
+      expect(blocked.isError).toBe(true)
+      expect(JSON.stringify(blocked.content)).toContain('个人任务未获准使用此工具')
+      await expect(service.sessions.agent(record.key)).rejects.toThrow('tool permissions')
+      remove()
+      expect(await service.sessions.agent(record.key)).toBe(agent)
+    }
+    await deliver(bot, inbound('wrong', { chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-b' } }))
+    expect(service.store.get(ImMessageKey('fake:bot', 'wrong'))).toBeUndefined()
+    await deliver(bot, inbound('bot', { chat: { id: 'dm-a', type: 'direct' }, sender: { id: 'user-a', isBot: true } }))
+    expect(await outcomeOf(service, 'bot')).toEqual({ kind: 'ignored' })
+  })
+
+  it('refuses ambiguous identities, read-only sources and missing reply permission', () => {
+    const sessions = { ensure: vi.fn(), get: vi.fn(), of: vi.fn(), deliveredTo: vi.fn() }
+    const config = Config({ sources: personalSources, personalDispatch: routes })
+    for (const patch of [{ users: [] }, { users: ['a', 'b'] }, { chats: [] }, { directOnly: false }, { bot: '*' }, { writable: false }]) {
+      const sources = [{ ...personalSources[0]!, ...patch }]
+      expect(() => new PersonalDispatch({ ...config, sources }, sessions)).toThrow(ImError)
+    }
+    expect(() => new PersonalDispatch({ ...config, personalDispatch: [routes[0]!, routes[0]!] }, sessions)).toThrow('multiple')
+    const restricted = [{ ...routes[0]!, restrict: { allow: [] } }]
+    expect(() => new PersonalDispatch({ ...config, personalDispatch: restricted }, sessions)).toThrow(ImError)
+    const shared = Config({ sources: personalSources, personalDispatch: routes, defaultDispatch: DISPATCHER })
+    expect(() => new PersonalDispatch(shared, sessions)).toThrow(ImError)
   })
 })

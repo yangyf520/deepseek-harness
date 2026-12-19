@@ -10,6 +10,7 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-tools'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ImSessionRecord } from './api.ts'
+import { browserTools } from './personal-browser.ts'
 import { ImError } from './error.ts'
 import { runKeyed } from './serial.ts'
 
@@ -30,7 +31,8 @@ export class ImAgentHost {
   /** Per-session open/dispose serialization. */
   private readonly chains = new Map<SessionId, Promise<unknown>>()
 
-  constructor(readonly ctx: Context) {
+  constructor(readonly ctx: Context, private readonly check?: (record: ImSessionRecord) => boolean,
+    private readonly setupPersonal?: (scope: Context, record: ImSessionRecord) => void) {
     ctx.on('agent/disposed', ({ agent }) => {
       if (this.handles.get(agent.session.id)?.agent === agent) this.handles.delete(agent.session.id)
     })
@@ -77,12 +79,27 @@ export class ImAgentHost {
     return runKeyed(this.chains, sessionId, operation)
   }
 
+  // Inherited masks do not remove scope-local tools contributed by a preset.
+  private checkTools(agent: Agent, record: ImSessionRecord): void {
+    const allowed = record.composition.restrict?.allow
+    const visible = agent.ctx.tools.getAll(agent)
+    if (!allowed?.includes('im_reply') || allowed.some(name => !visible.some(tool => tool.name === name))
+      || visible.some(tool => !allowed.includes(tool.name))) {
+      throw new ImError('access', 'Personal IM preset does not match the configured tool permissions.', { permanent: true })
+    }
+  }
+
   private async openNow(record: ImSessionRecord): Promise<Agent> {
+    const personal = this.check?.(record)
     const id = record.sessionId
     const current = this.live(id)
-    if (current) return current
+    if (current) {
+      if (personal) this.checkTools(current, record)
+      return current
+    }
     const live = this.ctx.agents.get(id)
     if (live) {
+      if (personal) throw new ImError('access', 'Cannot adopt a personal IM agent opened outside its tool restrictions.')
       // Already live under another client (e.g. the Web GUI restored it): share it, never dispose it.
       this.handles.set(id, { agent: live, dispose: () => Promise.resolve() })
       this.ctx.logger.warn('IM session %s was already live under another client; the IM host shares that agent.', id)
@@ -95,7 +112,16 @@ export class ImAgentHost {
         const presets = this.ctx.get('agentPresets')
         if (!presets) throw new ImError('configuration', `IM session ${id} requires the agent preset registry.`)
         await presets.mount(agentCtx, composition.agentPreset)
-        if (composition.restrict) agentCtx.tools.restrict(composition.restrict)
+        if (composition.restrict) {
+          agentCtx.tools.restrict(personal
+            ? { allow: composition.restrict.allow?.filter(name => !browserTools.includes(name)) ?? [] }
+            : composition.restrict)
+        }
+        if (personal) {
+          this.setupPersonal?.(agentCtx, record)
+          const allowed = new Set(composition.restrict?.allow)
+          agentCtx.tools.guard(exec => allowed.has(exec.name) ? undefined : '个人任务未获准使用此工具。')
+        }
       },
     }
     const handle = await this.ctx.sessionPersistence.stat(id)
@@ -103,6 +129,14 @@ export class ImAgentHost {
       : await this.ctx.agents.create({
         ...options, sessionId: id, meta: { cwd: composition.cwd, agentPreset: composition.agentPreset },
       })
+    if (personal) {
+      try {
+        this.checkTools(handle.agent, record)
+      } catch (error) {
+        await handle.dispose()
+        throw error
+      }
+    }
     this.handles.set(id, handle)
     return handle.agent
   }

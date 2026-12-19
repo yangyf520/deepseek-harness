@@ -23,7 +23,8 @@ import { ImError } from './error.ts'
 import { ImActivityTracker } from './activity.ts'
 import { ImFormatter } from './format.ts'
 import { ImAgentHost } from './hosting.ts'
-import { ImDispatcher } from './dispatcher.ts'
+import { mountMonitor } from './personal-monitor.ts'
+import { ImDispatcher, PersonalDispatch } from './dispatcher.ts'
 import { ImIntake, admit, draftOf, hasUnreadForward, readWithin } from './intake.ts'
 import { ImMediaStore } from './media.ts'
 import { ImOutputRegistry } from './outputs.ts'
@@ -91,6 +92,7 @@ export class ImService extends Service implements ImApi {
    * are owned by this one (a session opened from a tool call must not belong to the calling agent's scope).
    */
   private readonly home: Context
+  private readonly personal: PersonalDispatch
   private readonly sources = new Map<string, ImSourceConfig>()
   private timer: ReturnType<typeof setInterval> | undefined
   private closing = false
@@ -108,7 +110,8 @@ export class ImService extends Service implements ImApi {
     this.history = this.store
     this.media = new ImMediaStore(ctx, config)
     this.formatter = new ImFormatter(ctx, config, this.store, this.media)
-    this.agentHost = new ImAgentHost(ctx)
+    this.agentHost = new ImAgentHost(ctx, record => this.personal.check(record),
+      (scope, record) => { this.personal.mount(scope, this, record) })
     this.sessions = new ImSessionHost(ctx, config, { agents: this.agentHost, formatter: this.formatter })
     // `announced` reads `this.intake`, which this constructor creates right after: the closure only runs once a
     // publication completes, long after both exist.
@@ -118,11 +121,12 @@ export class ImService extends Service implements ImApi {
       announced: key => this.intake.announced(key),
       onResult: (bot, result) => { if (this.closing) this.recordOutbound(bot, result) },
     })
+    this.personal = new PersonalDispatch(config, this.sessions)
     const dispatcher = config.defaultDispatch === undefined ? undefined : new ImDispatcher(config.defaultDispatch, this.sessions)
     this.dispatcher = dispatcher
     this.intake = new ImIntake(ctx, config, this.store, {
       event: (message, source) => this.event(message, source),
-      ...dispatcher === undefined ? {} : { unhandled: (event: ImMessageEvent) => dispatcher.handle(event) },
+      unhandled: (event: ImMessageEvent) => (dispatcher ?? this.personal).handle(event),
     })
     this.activity = new ImActivityTracker(ctx, {
       hosted: id => this.sessions.hosted(id),
@@ -164,15 +168,20 @@ export class ImService extends Service implements ImApi {
     const startup = (async () => {
       await this.store.start()
       checkActive()
+      await this.personal.start(ctx)
+      checkActive()
       await this.sessions.start()
       checkActive()
       await this.sender.start()
       checkActive()
       offSend = ctx.on('send', (bot, result) => { this.recordOutbound(bot, result) }, { global: true })
+      if (this.config.personalDispatch?.length) {
+        mountMonitor(ctx, this, key => this.personal.has(key), this.config.personalProgressMs)
+      }
       this.activity.start()
       this.outputs.start()
       ctx.inject(['tools', 'systemPrompt'], (scoped) => { applyTools(scoped, this, this.config) })
-      const dispatcher = this.dispatcher
+      const dispatcher = this.dispatcher ?? (this.config.personalDispatch?.length ? this.personal : undefined)
       if (dispatcher !== undefined) {
         ctx.inject(['systemPrompt'], (scoped) => {
           const { prompt } = dispatcher.config
@@ -201,6 +210,7 @@ export class ImService extends Service implements ImApi {
           ['the intake', () => this.intake.dispose()],
           ['the session records', () => this.sessions.dispose()],
           ['the hosted agents', () => this.agentHost.disposeAll()],
+          ['the verification journal', () => this.personal.dispose()],
           ['the turn outputs', () => this.outputs.dispose()],
           ['the sender', () => this.sender.dispose()],
           ['the outbound send listener', () => {

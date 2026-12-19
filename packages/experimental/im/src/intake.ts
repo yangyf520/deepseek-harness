@@ -747,7 +747,7 @@ function chatOf(bot: string, chat: ChatRef, source: ImSourceConfig): ImChat {
  * @returns true when the rule names this bot (or any bot) and this chat (or every chat).
  */
 export function admitsChat(source: ImSourceConfig, bot: string, chat: ChatRef): boolean {
-  return (source.bot === '*' || source.bot === bot) && allows(source.chats, chat.id)
+  return (!source.directOnly || chat.type === 'direct') && (source.bot === '*' || source.bot === bot) && allows(source.chats, chat.id)
 }
 
 /**

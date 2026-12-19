@@ -935,6 +935,15 @@ describe('ImIntake outbound', () => {
 describe('admission and drafts', () => {
   const source: ImSourceConfig = { id: 'team', bot: 'fake:bot', writable: true, store: 'all' }
 
+  it('limits a personal source to the owner’s direct chat with the configured bot', () => {
+    const personal = { ...source, directOnly: true, users: ['user-1'] }
+    const dm = inbound({ chat: { id: 'chat', type: 'direct' } })
+    expect(admit([personal], source.bot, dm)).toBe(personal)
+    expect(admit([personal], source.bot, inbound({ chat: { id: 'chat', type: 'group' } }))).toBeUndefined()
+    expect(admit([personal], 'fake:other', dm)).toBeUndefined()
+    expect(admit([{ ...personal, users: ['someone-else'] }], source.bot, dm)).toBeUndefined()
+  })
+
   it('matches the first admitting rule', () => {
     const any: ImSourceConfig = { id: 'any', bot: '*', writable: false, store: 'all' }
     const message = inbound()

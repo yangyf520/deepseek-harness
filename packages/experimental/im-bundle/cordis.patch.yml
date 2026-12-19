@@ -83,6 +83,9 @@
     - id: im-session-commands
       name: '@deepseek-ai/dsh-im-session-commands'
 
+    - id: im-approval-chat
+      name: '@deepseek-ai/dsh-im-bundle'
+
     # Private-message proxy answering: poll the owner's Feishu DMs through the
     # feishu connector's managed lark-cli, draft every unanswered whitelisted
     # message in its own isolated session, and send back as the owner only after

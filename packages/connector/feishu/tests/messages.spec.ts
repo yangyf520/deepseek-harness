@@ -218,3 +218,118 @@ it('resolves an approval chat only for the exact bot and owner pair', async () =
   pair.chatter_id2 = 'ou_other'
   expect(await account.approvalChat('ou_bot', signal)).toBeUndefined()
 })
+
+it('passes a web grant to managed messages and contact search without falling back after revocation', async () => {
+  const web = { token: async (): Promise<string | undefined> => 'fixture-secret', login: vi.fn(), logout: vi.fn() }
+  const client = createLarkHandle(subprocess, new Context().logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { appId: 'cli_app', owner: 'ou_owner' }, web: () => web,
+  })
+  onTestFinished(() => client.dispose())
+  subprocess.respond = (child) => {
+    expect(child.spec.argv).not.toContain('fixture-secret')
+    if (['im', 'contact'].includes(child.spec.argv[1]!)) {
+      expect(child.spec.argv).not.toContain('--profile')
+      expect(child.spec.env?.LARKSUITE_CLI_USER_ACCESS_TOKEN).toBe('fixture-secret')
+    } else expect(child.spec.env).toBeUndefined()
+    child.reply({ stdout: JSON.stringify({ messages: [] }) })
+  }
+  expect(await client.provider.authStatus(signal, 'identity')).toMatchObject({ connected: true, replies: true })
+  expect(await client.provider.history('oc_a', 1, signal)).toEqual([])
+  subprocess.respond = (child) => {
+    expect(child.spec.argv).not.toContain('--profile')
+    expect(child.spec.argv).not.toContain('fixture-secret')
+    expect(child.spec.env?.LARKSUITE_CLI_USER_ACCESS_TOKEN).toBe('fixture-secret')
+    child.reply({ stdout: JSON.stringify({ data: { users: [{ open_id: 'ou_a', localized_name: '甲' }] } }) })
+  }
+  expect(await client.contacts('甲', signal)).toEqual([{ openId: 'ou_a', name: '甲' }])
+  web.token = async () => undefined
+  await expect(client.contacts('甲', signal)).rejects.toThrow('authorization unavailable')
+  web.token = async () => { throw new Error('expired') }
+  expect(await client.provider.authStatus(signal)).toEqual({ connected: false, reason: 'unverified' })
+  await client.login(vi.fn(), signal)
+  expect(web.login).toHaveBeenCalledOnce()
+})
+
+it('does not advance a poll over incomplete private message results', async () => {
+  subprocess.respond = (child) => {
+    child.reply({ stdout: '{"data":{"messages":[],"has_more":true}}' })
+  }
+  await expect(provider.searchInbound({ since: '2026-01-01', pageSize: 50, maxPages: 10, senderIds: [] }, signal))
+    .rejects.toThrow('Incomplete Feishu search window')
+})
+
+it('uses the mounted bot for approval and rejects a chat for another owner', async () => {
+  const pair = { chatter_id1: 'ou_bot', chatter_id2: 'ou_me', chat_id: 'oc_direct' }
+  const queryApproval = vi.fn(async () => ({ data: { p2p_chats: [pair] } }))
+  const account = createLarkHandle(subprocess, new Context().logger, {
+    binDir: undefined, commandTimeoutMs: 5000, personal: { owner: 'ou_me', appId: 'cli_app' }, queryApproval,
+  })
+  onTestFinished(() => account.dispose())
+  expect(await account.approvalChat('ou_bot', signal)).toBe('oc_direct')
+  expect(queryApproval).toHaveBeenCalledWith('ou_bot', signal)
+  pair.chatter_id2 = 'ou_other'
+  expect(await account.approvalChat('ou_bot', signal)).toBeUndefined()
+})
+
+it('drains capped search batches with the same filters and deduplicates overlapping results', async () => {
+  const item = (message_id: string) => ({ message_id, chat_id: 'oc_a', sender: { id: 'ou_a' } })
+  const requests: string[][] = []
+  subprocess.respond = (child) => {
+    const args = child.spec.argv.slice(1)
+    requests.push(args)
+    child.reply({ stdout: JSON.stringify(requests.length === 1
+      ? { data: { messages: [item('new'), item('middle')], has_more: true, page_token: 'next' } }
+      : { messages: [item('middle'), item('old')], has_more: false }) })
+  }
+  const rows = await provider.searchInbound({ since: '2026-01-01', pageSize: 1, maxPages: 2, senderIds: ['ou_a'], chatId: 'oc_a' }, signal)
+  expect(rows.map(row => row.messageId)).toEqual(['new', 'middle', 'old'])
+  expect(requests).toHaveLength(2)
+  expect(requests[0]).toEqual(expect.arrayContaining(['--sender', 'ou_a', '--chat-id', 'oc_a', '--start', '2026-01-01']))
+  expect(requests[1]).toEqual([...requests[0]!, '--page-token', 'next'])
+})
+
+it('stops a repeated continuation without exposing partial results or the cursor', async () => {
+  let runs = 0
+  subprocess.respond = (child) => {
+    runs++
+    child.reply({ stdout: '{"messages":[],"page_token":"private","has_more":true}' })
+  }
+  await expect(provider.searchInbound({ since: '2026-01-01', pageSize: 50, maxPages: 10, senderIds: [] }, signal))
+    .rejects.toThrow(/^Incomplete Feishu search window$/u)
+  expect(runs).toBe(2)
+})
+
+it('reads formatted text posts while keeping media and resource identifiers out of history text', async () => {
+  const messages = [
+    ['post', '方便提供版本号吗？'], ['post', '请看这里 ![Image](img_private)'], ['file', 'file_private'],
+    ['image', 'img_private'], ['audio', '<audio key="file_private"/>'], ['media', 'file_private'],
+  ].map(([msg_type, content], index) => ({ message_id: String(index), msg_type, content, sender: { id: 'ou_a' } }))
+  subprocess.respond = (child) => {
+    expect(child.spec.argv).toContain('--no-reactions')
+    expect(child.spec.argv).not.toContain('--download-resources')
+    child.reply({ stdout: JSON.stringify({ messages }) })
+  }
+  const history = await provider.history('oc_a', messages.length, signal)
+  expect(history.map(row => row.attachment)).toEqual([undefined, 'mixed', 'file', 'image', 'audio', 'video'])
+  expect(history.map(row => row.text)).toEqual(['方便提供版本号吗？', '', '', '', '', ''])
+  expect(provider.leaksPlatformId('img_private')).toBe(true)
+  expect(provider.leaksPlatformId('file_private')).toBe(true)
+  expect(provider.leaksPlatformId('profile_name')).toBe(false)
+})
+
+it('keeps a numeric error code verbatim when the CLI has already extracted the text', async () => {
+  subprocess.respond = (child) => {
+    child.reply({ stdout: JSON.stringify({ messages: [
+      { message_id: 'om_1', sender: { id: 'ou_a' }, msg_type: 'text', content: '500' },
+    ] }) })
+  }
+  expect(await provider.history('oc_a', 1, signal)).toMatchObject([{ text: '500' }])
+})
+
+it('rejects malformed search batches instead of advancing beyond an unidentified conversation', async () => {
+  subprocess.respond = (child) => {
+    child.reply({ stdout: '{"messages":[{"chat_id":"","message_id":"om_a","sender":{"id":"ou_a"}}]}' })
+  }
+  await expect(provider.searchInbound({ since: '2026-01-01', pageSize: 50, maxPages: 10, senderIds: [] }, signal))
+    .rejects.toThrow('Invalid Feishu search result')
+})

@@ -1,4 +1,5 @@
 /** Operator configuration of dsh-im: admission sources, deployment limits, and the default dispatcher. */
+import { Verification } from './personal-verification.ts'
 import z from '@deepseek-ai/schemastery'
 import type { ImConfig } from './api.ts'
 
@@ -15,6 +16,7 @@ const Source = z.object({
   id: z.string().required(),
   bot: z.string().required(),
   chats: z.array(z.string()),
+  directOnly: z.boolean(),
   users: z.array(z.string()),
   writable: z.boolean().default(false),
   store: z.union(['all', 'addressed']).default('all'),
@@ -69,6 +71,30 @@ export const Config = z.object({
     maxMemberPages: z.natural().min(1).max(100).default(10),
     fileDir: z.string().default('.dsh/im'),
   }),
+  personalProgressMs: z.union([z.natural().min(1000).max(3600000), z.const(undefined)]),
+  personalRoles: z.union([z.dict(z.array(z.string().min(1))), z.const(undefined)]),
+  personalDispatch: z.union([z.array(z.object({
+    source: z.string().min(1).required(),
+    role: z.union([z.string().min(1), z.const(undefined)]),
+    browser: z.union([z.object({
+      origins: z.array(z.string().min(1)).min(1).required(),
+      localLogin: z.union([z.object({
+        entry: z.string().min(1).required(),
+        landing: z.string().min(1).required(),
+        submit: z.array(z.string().min(1)).min(1).required(),
+        queryKeys: z.union([z.array(z.string().min(1)).min(1), z.const(undefined)]),
+        timeoutMs: z.natural().min(1000).max(900000).required(),
+      }), z.const(undefined)]),
+      executablePath: z.string().min(1).required(),
+    }), z.const(undefined)]),
+    verification: z.union([Verification, z.const(undefined)]),
+    approvalTimeoutMs: z.union([z.natural().min(1000).max(3600000), z.const(undefined)]),
+    agentPreset: z.string().min(1).required(),
+    provider: z.string().min(1).required(),
+    model: z.string().min(1).required(),
+    cwd: z.string().min(1).required(),
+    restrict: z.object({ allow: z.array(z.string().min(1)).required() }).required(),
+  })), z.const(undefined)]),
   defaultDispatch: z.union([Dispatcher, z.const(undefined)]),
 })
 

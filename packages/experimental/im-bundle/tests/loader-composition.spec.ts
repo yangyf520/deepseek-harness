@@ -8,6 +8,7 @@
  * injects and config — not the behaviour of the single packages, which their own suites own.
  */
 
+import * as ApprovalChat from '../src/index.ts'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -130,6 +131,7 @@ describe('IM bundle rows', () => {
       ['im-qq', '@deepseek-ai/cordis-plugin-im-adapter-qq'],
       ['im', '@deepseek-ai/dsh-im'],
       ['im-session-commands', '@deepseek-ai/dsh-im-session-commands'],
+      ['im-approval-chat', '@deepseek-ai/dsh-im-bundle'],
       ['im-reply', '@deepseek-ai/dsh-im-reply'],
     ])
   })
@@ -247,6 +249,7 @@ async function boot(): Promise<Booted> {
       child.plugin(FakeAdapter, { modes: { text: createTextMode() }, selfId: 'cli_fake' })
     })],
     ['@deepseek-ai/cordis-plugin-im-adapter-qq', fake('im-qq')],
+    ['@deepseek-ai/dsh-im-bundle', ApprovalChat],
     ['@deepseek-ai/dsh-im', fake('im', [], (child) => { child.provide('im', im) })],
     ['@deepseek-ai/dsh-im-session-commands', fake('im-session-commands', ['im'])],
   ])
@@ -300,6 +303,9 @@ describe('IM bundle Loader composition', () => {
     const bot = booted.ctx.satori.bots[0]
     expect(bot).toBeInstanceOf(FakeAdapter)
     expect(bot?.id).toBe('fake:bot')
+    await expect(booted.ctx.imApprovalChat.query(bot!, 'user', new AbortController().signal)).resolves.toBeUndefined()
+    await booted.ctx.fiber.dispose()
+    expect(booted.ctx.get('imApprovalChat')).toBeUndefined()
     // `im-feishu` declares `inject: [im]` in `cordis.patch.yml`, so the adapter activates only after `im` provides `ctx.im`.
     expect(booted.applied.indexOf('im')).toBeLessThan(booted.applied.indexOf('im-feishu'))
   })
@@ -441,6 +447,7 @@ describe('IM bundle Loader composition', () => {
         },
       }],
       ['@deepseek-ai/cordis-plugin-im-adapter-qq', { name: 'im-qq', apply: () => {} }],
+      ['@deepseek-ai/dsh-im-bundle', ApprovalChat],
       ['@deepseek-ai/dsh-im', ImService],
       ['@deepseek-ai/dsh-im-session-commands', SessionCommands],
     ])

@@ -1,8 +1,7 @@
 /** Published sections for authorized readers and live Feishu documents for personal Web sessions. @module */
-import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { createWikiReadTool } from '@deepseek-ai/dsh-tool-wiki-tools'
-import { denied, accountKey, publishedFor, sectionFields, type ImReplyRuntime } from './runtime.ts'
+import { draftDigest, denied, accountKey, publishedFor, sectionFields, type ImReplyRuntime } from './runtime.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { createLarkHandle, type LarkHandle } from '@deepseek-ai/dsh-feishu'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -105,7 +104,7 @@ export function knowledgeTools<T extends Pick<Section, 'ref' | 'title' | 'revisi
         if (!item || matches.length !== 1) return unavailable
         const text = await read(item, exec)
         exec.signal.throwIfAborted()
-        if (!text) return unavailable
+        if (!text || offset >= text.length) return unavailable
         const end = offset + maxChars
         return JSON.stringify({ source: '已发布资料', ref, title: item.title, revision: item.revision,
           content: text.slice(offset, end), truncated: text.length > end, nextOffset: end < text.length ? end : null })
@@ -132,7 +131,7 @@ export async function readPublished(
     if (!host?.wikiContext || !root || item.owner !== owner || !/^wiki-[a-f0-9]{64}$/u.test(item.ref)) return undefined
     const page = await createWikiReadTool(host.wikiContext, root).execute({ path: join(root, item.ref + '.md') }, exec)
     if (!page || typeof page !== 'object' || !('content' in page) || typeof page.content !== 'string') return undefined
-    return createHash('sha256').update(page.content).digest('hex') === item.digest ? page.content : undefined
+    return draftDigest(page.content) === item.digest ? page.content : undefined
   }
   const auth = await lark.provider.authStatus(signal, 'documents')
   if (!auth.connected || auth.openId !== owner) return undefined

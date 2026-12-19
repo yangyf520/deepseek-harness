@@ -299,6 +299,8 @@ export interface ImSourceConfig {
   bot: string
   /** Platform chat ids; absent or empty = any chat of the bot. */
   chats?: string[]
+  /** Restrict this source to direct conversations, including stored publication targets. */
+  directOnly?: boolean
   /** Sender allowlist (platform user ids); absent or empty = any. */
   users?: string[]
   /** Sessions may publish into these chats. */
@@ -382,6 +384,19 @@ export interface ImConfig {
    * present, every addressed message no listener handled reaches one shared hosted session (`im:dispatcher`).
    */
   defaultDispatch?: ImDispatcherConfig | undefined
+  /** Delay before the first private progress notice. Omit to disable. */
+  personalProgressMs?: number | undefined
+  /** Optional operator-defined tool grants by role. */
+  personalRoles?: Record<string, string[]> | undefined
+  /** Direct task sessions for individually pinned sources. Mutually exclusive with shared dispatch. */
+  personalDispatch?: (Omit<ImComposition, 'restrict'> & {
+    source: string
+    restrict: { allow: string[] }
+    browser?: import('./personal-browser.ts').PersonalBrowser | undefined
+    verification?: import('./personal-verification.ts').VerificationConfig | undefined
+    approvalTimeoutMs?: number | undefined
+    role?: string | undefined
+  })[] | undefined
 }
 
 /**

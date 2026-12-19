@@ -3,15 +3,15 @@
  * Without webOwners the plugin preserves the standalone CLI account and owner command panel.
  * @module @deepseek-ai/dsh-im-reply
  */
+import pLimit from 'p-limit'
 import { manage, settingsRequest } from './settings.ts'
 import { tenantKnowledgeTools } from './knowledge.ts'
 import { isAbsolute } from 'node:path'
 import { createLarkHandle } from '@deepseek-ai/dsh-feishu'
 import { startApprovalBridge } from './approval.ts'
-import { WriteQueue } from '@deepseek-ai/dsh-im'
+import { type ImChatKey, WriteQueue } from '@deepseek-ai/dsh-im'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ImChatKey } from '@deepseek-ai/dsh-im'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import type {} from '@deepseek-ai/dsh-im'
@@ -79,9 +79,10 @@ export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> 
     throw new Error('个人代答需要 enabled、唯一的飞书用户和 lark:应用ID|auto。自助开通仅支持多租户。')
   }
   ctx.provide('imReply', { accounts, appId })
+  const poll = pLimit(config.accountConcurrency)
   const open = async (owner: string) => {
     const id = accountKey(appId, owner)
-    return mount(ctx, { ...config, enabled: false, agentPreset: config.agentPreset + '-' + id }, accounts, { appId, owner, id })
+    return mount(ctx, { ...config, enabled: false, agentPreset: config.agentPreset + '-' + id }, accounts, { appId, owner, id, poll })
   }
   if (!local) {
     ctx.inject(['tools', 'authIdentity', 'tenantScope'], (scope) => {
@@ -135,10 +136,18 @@ const ownerId = z.string().regex(/^ou_[a-zA-Z0-9_-]+$/u)
 
 /** Mount one account with its own CLI, durable tables, sessions, approvals and send queue. */
 async function mount(ctx: Context, config: ImReplyConfig, accounts: Map<string, ImReplyRuntime>,
-  personal?: { appId: string; owner: string; id: string }): Promise<((input: unknown) => Promise<unknown>) | undefined> {
+  personal?: { appId: string; owner: string; id: string; poll: ReturnType<typeof pLimit> },
+): Promise<((input: unknown) => Promise<unknown>) | undefined> {
   const domain = await ctx.storageDomain.open(personal ? { ...imReplyDomain, name: 'im_reply_' + personal.id } : imReplyDomain)
   ctx.effect(() => () => domain.close(), 'im-reply.domain()')
   const lark = createLarkHandle(ctx.subprocess, ctx.logger, {
+    queryApproval: personal && ctx.get('imApprovalChat') && (async (self, signal) => {
+      const bot = ctx.im.bot(brandString<ImChatKey>('lark:' + personal.appId + '|auto'))
+      if (bot.selfId !== self) return undefined
+      return ctx.get('imApprovalChat')?.query(bot, personal.owner, AbortSignal.any([signal, AbortSignal.timeout(config.commandTimeoutMs)]))
+    }),
+    web: personal && process.env.DSH_MULTI_TENANT !== 'false'
+      ? () => ctx.get('authIdentity')?.replyGrant(personal.appId, personal.owner) : undefined,
     personal, tenant: personal && process.env.DSH_MULTI_TENANT !== 'false'
       ? () => ctx.get('authIdentity')?.replyTenant(personal.appId, personal.owner) : undefined,
     binDir: config.larkBinDir, commandTimeoutMs: config.commandTimeoutMs,
@@ -160,6 +169,7 @@ async function mount(ctx: Context, config: ImReplyConfig, accounts: Map<string, 
     ctx, config, domain, provider: lark.provider, readSection: lark.readSection.bind(lark),
     personalDocs: lark.personalDocs,
     searchSpace: lark.searchSpace.bind(lark), ownerOpenId, lastCardFailure: '',
+    ...personal && { poll: personal.poll },
     sends: new WriteQueue(), searchFailureNotified: false,
     cancelPeerApprovals: () => {
       // Replaced by the approval bridge; a pause before the bridge mounts has no card to cancel.
