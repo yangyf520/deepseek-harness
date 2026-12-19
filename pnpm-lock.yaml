@@ -12694,6 +12694,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: link:../../../vendor/schemastery
         version: link:../../../vendor/schemastery
+      playwright-core:
+        specifier: 1.61.1
+        version: 1.61.1
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -12776,6 +12779,9 @@ importers:
       '@deepseek-ai/dsh-system-prompt':
         specifier: workspace:*
         version: link:../../core/system-prompt
+      '@deepseek-ai/dsh-tool-fs':
+        specifier: workspace:*
+        version: link:../../fs/tool-fs
       '@deepseek-ai/dsh-tool-registry-native':
         specifier: workspace:*
         version: link:../../core/tool-registry-native
@@ -12785,6 +12791,9 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: workspace:*
         version: link:../../core/tools
+      '@deepseek-ai/dsh-user-approval':
+        specifier: workspace:*
+        version: link:../../interaction/user-approval
       '@deepseek-ai/dsh-working-directory':
         specifier: workspace:*
         version: link:../../session/working-directory
@@ -12894,6 +12903,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: link:../../../vendor/schemastery
         version: link:../../../vendor/schemastery
+      p-limit:
+        specifier: 7.3.3
+        version: 7.3.3
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -12901,6 +12913,9 @@ importers:
       '@deepseek-ai/cordis':
         specifier: workspace:~
         version: link:../../../vendor/cordis
+      '@deepseek-ai/cordis-plugin-im-adapter-lark':
+        specifier: workspace:~
+        version: link:../../../vendor/im/adapter-lark
       '@deepseek-ai/cordis-plugin-im-core':
         specifier: workspace:~
         version: link:../../../vendor/im/core
@@ -15765,9 +15780,6 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: link:../../../vendor/schemastery
         version: link:../../../vendor/schemastery
-      qrcode.react:
-        specifier: ^4.2.0
-        version: 4.2.0(react@19.3.1)
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: workspace:~

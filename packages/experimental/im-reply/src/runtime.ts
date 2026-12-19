@@ -101,6 +101,8 @@ export interface ImReplyConfig {
   contextMessageLimit: number
   /** Maximum simultaneous peer history requests per scan. */
   historyConcurrency: number
+  /** Maximum active personal scans across this plugin instance. */
+  accountConcurrency: number
   /** Only this owner's explicitly shared Wiki space can supply remote search hints. */
   sharedSpace?: {
     /** Open ID that may search this space. */
@@ -172,6 +174,7 @@ export const Config: z<Partial<ImReplyConfig>, ImReplyConfig> = z.object({
   supportSkillDir: z.string().min(1).required(false),
   knowledge: z.array(z.object({ ...sectionFields, peer: z.string().min(1).required(), owner: z.string().min(1).required() })).default([]),
   knowledgeMaxChars: z.natural().min(1).default(4000),
+  accountConcurrency: z.natural().min(1).default(4),
   historyConcurrency: z.natural().min(1).default(3),
   denyKeywords: z.array(z.string()).default([]),
   approvalTtlSeconds: z.natural().default(600),
@@ -325,6 +328,7 @@ export interface ImReplyRuntime {
   ownsSpace?: () => boolean
   prefix?: string
   preferences?: Preferences
+  poll?: (scan: () => Promise<void>) => Promise<void>
   stopPolling?: () => Promise<void>
   bindOwner?: (key: string) => Promise<void>
   /**
@@ -336,6 +340,8 @@ export interface ImReplyRuntime {
   lastCardFailure: string
   /** Serialize final checks and sends across all peers. */
   sends: WriteQueue
+  lastScan?: { queueMs: number; elapsedMs: number }
+  syncFailed?: boolean
   /** True after the owner has been told once that inbound search is failing; cleared on the next successful search. */
   searchFailureNotified: boolean
   /**
@@ -347,6 +353,8 @@ export interface ImReplyRuntime {
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
+    /** The IM bundle resolves the direct chat using its mounted application identity. */
+    imApprovalChat: { query(bot: import('@deepseek-ai/cordis-plugin-im-core').Bot, owner: string, signal: AbortSignal): Promise<unknown> }
     /**
      * The host-provided `dsh-im-reply` runtime: the opened domain, the resolved configuration, the messaging
      * provider, and the host context.
@@ -372,11 +380,7 @@ export function proxyTools(config: ImReplyConfig): ToolRestriction {
 /** Messages one search page carries. */
 const PAGE_SIZE = 50
 
-/**
- * Pages one scan follows, a burst ceiling rather than a preference: results arrive newest first, so stopping at the
- * first page would let the cursor advance over unread older messages in the window and lose them. At 50 messages per
- * page this drains 500 private messages of a catch-up window, past what one owner's p2p traffic reaches in minutes.
- */
+/** Pages aggregated by one CLI call. The connector follows continuation tokens within the scan deadline. */
 const MAX_SEARCH_PAGES = 10
 
 /** Check before model admission, card rendering and delivery.
@@ -395,8 +399,7 @@ export function denied(rt: ImReplyRuntime, text: string): boolean {
 
 /** Name the proxy uses for a peer: the operator's own label, else the display name on the inbound message. */
 function peerName(entryName: string, message: DmMessage, peerOu: string): string {
-  if (entryName.length > 0) return entryName
-  return message.senderName.length > 0 ? message.senderName : peerOu
+  return (entryName || message.senderName).replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, ' ').trim() || peerOu
 }
 
 /**
@@ -434,26 +437,34 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
   }
   const superseded = [...pending.entries()].some(([key, row]) => row.peerOu === peerOu && key !== id)
   if (superseded) await stopPeerWork(rt, peerOu)
-  if (message.senderId !== peerOu || message.senderType !== 'user' || !message.text.trim()) return
+  if (message.senderId !== peerOu || message.senderType !== 'user' || (!message.attachment && !message.text.trim())) return
   const key = (rt.prefix ?? KEY_PREFIX) + peerOu
   const sessions = rt.ctx.im.sessions
   if (sessions.deliveredTo(key, id) !== undefined || domain.table('sent').get(id)) return
   const label = peerName(entry?.name ?? '', message, peerOu)
   const name = denied(rt, label) ? '同事' : label
-  if (denied(rt, message.text)) {
-    await rt.ctx.im.send(brandString<ImChatKey>(config.ownerChatKey),
-      h.text(`已跳过 ${name} 的私信（可能含敏感信息），未进入拟稿。`), { operationId: (rt.prefix ?? KEY_PREFIX) + 'skip:' + id })
+  if (message.attachment || denied(rt, message.text)) {
+    const notice = message.attachment
+      ? `${name} 发来了含附件的私信，请在飞书原聊天中查看并回复。`
+      : `已跳过 ${name} 的私信（可能含敏感信息），未进入拟稿。`
+    const result = await rt.ctx.im.send(brandString<ImChatKey>(config.ownerChatKey),
+      h.text(notice), { operationId: (rt.prefix ?? KEY_PREFIX) + 'skip:' + id })
+    if (result.status !== 'confirmed') throw new Error('Unconfirmed owner handoff')
     return
   }
   const evidence = domain.table('evidence')
   const route = replyModel(rt)
-  const previous = sessions.get(key)?.composition
-  if (evidence.get(peerOu) || (previous && (previous.provider !== route.provider || previous.model !== route.model))) {
+  const current = sessions.get(key)
+  const previous = current?.composition
+  const changedConsent = current && current.meta?.consentSince !== rt.preferences?.since
+  if (changedConsent || evidence.get(peerOu) || (previous && (previous.provider !== route.provider
+    || previous.model !== route.model || previous.cwd !== config.cwd || previous.agentPreset !== config.agentPreset))) {
     await sessions.reset(key, 'reply-context-refresh')
     await evidence.delete(peerOu)
   }
   const record = await sessions.ensure({
     key, owner: 'im-reply',
+    ...rt.preferences && { meta: { consentSince: rt.preferences.since } },
     composition: {
       agentPreset: config.agentPreset, cwd: config.cwd, ...route, restrict: proxyTools(config),
     },
@@ -465,7 +476,7 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
   const anchor = superseded ? -1 : history.findIndex(item =>
     item.senderId === peerOu && sessions.deliveredTo(key, item.messageId) === record.sessionId)
   const lines = (anchor < 0 ? history : history.slice(0, anchor)).toReversed()
-    .filter(item => item.createTimeMs >= (rt.preferences?.since ?? 0) && !item.deleted && item.text.trim() && item.senderType === 'user' && !denied(rt, item.text)
+    .filter(item => item.createTimeMs >= (rt.preferences?.since ?? 0) && !item.deleted && !item.attachment && item.text.trim() && item.senderType === 'user' && !denied(rt, item.text)
       && (item.senderId === peerOu || item.senderId === rt.ownerOpenId))
     .map(item => ({ speaker: item.senderId === peerOu ? 'peer' : 'owner', text: item.text }))
   const prompt = JSON.stringify({
@@ -535,14 +546,21 @@ export async function runTick(rt: ImReplyRuntime, signal: AbortSignal): Promise<
   const whitelist = !selected ? [] : [...domain.table('whitelist').keys()].filter(peer =>
     allowsPeer(rt, peer) && !pauseActive(domain.table('paused').get(peer), now))
   if (selected && whitelist.length === 0) return
+  const cursor = domain.table('cursor').get('poll')
+  async function retainWindow() {
+    if (!cursor && !signal.aborted) {
+      const resume = now - config.initialLookbackMs + config.pollOverlapMs
+      await domain.table('cursor').put('poll', { iso: provider.formatSearchTime(resume) })
+    }
+  }
   const owner = await provider.authStatus(signal)
   if (!owner.connected || owner.openId !== rt.ownerOpenId) {
+    await retainWindow()
     if (!rt.searchFailureNotified) await notifyOwner(rt, '飞书登录身份无法核实，已停止读取私信。请检查 /im-reply auth。')
     rt.searchFailureNotified = true
     return
   }
   signal.throwIfAborted()
-  const cursor = domain.table('cursor').get('poll')
   // A stored cursor resumes from an overlapped window; without one, the catch-up window is its own setting rather
   // than the cadence, so a restart after downtime can still answer a recent DM.
   const sinceMs = cursor === undefined
@@ -557,6 +575,7 @@ export async function runTick(rt: ImReplyRuntime, signal: AbortSignal): Promise<
     }, signal)
     rt.searchFailureNotified = false
   } catch (error) {
+    await retainWindow()
     rt.ctx.logger.warn('im-reply search failed: %s', error instanceof Error ? error.name : 'unknown')
     if (!rt.searchFailureNotified) {
       rt.searchFailureNotified = true
@@ -597,7 +616,10 @@ export async function runTick(rt: ImReplyRuntime, signal: AbortSignal): Promise<
   }
   const results = await Promise.all(Array.from({ length: Math.min(active.size, config.historyConcurrency) }, refresh))
   // Hold the cursor when a delivery failed: advancing it would drop that message once the overlap window slides past.
-  if (!signal.aborted && results.every(Boolean) && latest > 0) await domain.table('cursor').put('poll', { iso: provider.formatSearchTime(latest) })
+  if (signal.aborted) return
+  rt.syncFailed = !results.every(Boolean)
+  if (rt.syncFailed) await retainWindow()
+  else if (latest > 0) await domain.table('cursor').put('poll', { iso: provider.formatSearchTime(latest) })
 }
 
 /**
@@ -613,9 +635,24 @@ export function startPolling(rt: ImReplyRuntime): void {
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async (): Promise<void> => {
       try {
-        await runTick(rt, abort.signal)
+        const queued = performance.now()
+        const scan = async () => {
+          abort.signal.throwIfAborted()
+          const started = performance.now()
+          await runTick(rt, abort.signal)
+          if (abort.signal.aborted) return
+          const queueMs = Math.round(started - queued)
+          const elapsedMs = Math.round(performance.now() - started)
+          rt.lastScan = { queueMs, elapsedMs }
+          rt.ctx.logger.debug('im-reply poll queueMs=%d elapsedMs=%d pending=%d', queueMs, elapsedMs, rt.domain.table('pending').size)
+        }
+        if (rt.poll) await rt.poll(scan)
+        else await scan()
       } catch (error) {
-        if (!abort.signal.aborted) rt.ctx.logger.warn('im-reply poll failed: %s', error instanceof Error ? error.name : 'unknown')
+        if (!abort.signal.aborted) {
+          rt.syncFailed = true
+          rt.ctx.logger.warn('im-reply poll failed: %s', error instanceof Error ? error.name : 'unknown')
+        }
       }
       if (!abort.signal.aborted) timer = setTimeout(() => { active = tick() }, config.pollIntervalMs)
     }
@@ -653,6 +690,13 @@ const SECRET_FIELD = /(?:(?:refresh|access)[_-]?token|app[_-]?secret|authorizati
 const PRIVATE_LINK = /https?:\/\/[^/]*(?:feishu\.cn|larksuite\.com)\/(?:docx?|wiki|sheets|base)\//u
 const CREDENTIAL = /(\bbearer\s+[\w.-]+|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret|密码|验证码|密钥)["']?\s*[:=]\s*\S)/iu
 
+// Compare entire quantities so 5% cannot be justified by 15% or 0.5%.
+function businessFigures(text: string): string[] {
+  const normalized = text.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, '')
+  return (normalized.match(/[+-]?\d+(?:\.\d+)?\s*(?:亿元|万元|美元|人民币|元|%|个工作日|工作日)/gu) ?? [])
+    .map(value => value.replace(/\s+/gu, ''))
+}
+
 /** Outcome of one gate run. */
 export type GateResult =
   | { status: 'sent'; messageId?: string }
@@ -667,6 +711,8 @@ export interface SendRequest {
   sourceMessageId: string
   /** Exact incoming message shown beside the approved draft. */
   sourceText: string
+  approvedRefs?: readonly string[]
+  readSource?: (item: Section | PublishedPage) => Promise<string | undefined>
 }
 
 /**
@@ -695,7 +741,7 @@ export async function runSendGate(rt: ImReplyRuntime, req: SendRequest, signal: 
 }
 
 async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: AbortSignal): Promise<GateResult> {
-  const { ctx, config, domain, provider } = rt
+  const { config, domain, provider } = rt
 
   const prior = domain.table('sent').get(req.sourceMessageId)
   if (prior !== undefined) {
@@ -712,14 +758,27 @@ async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: Abort
 
   const owner = await provider.authStatus(signal)
   if (!owner.connected || owner.openId !== rt.ownerOpenId) return { status: 'refused', reason: 'identity_changed' }
-  const evidence = domain.table('evidence').get(req.peerOu) ?? []
-  for (const fingerprint of evidence) {
-    const section = publishedFor(rt, req.peerOu).find(item => draftDigest(JSON.stringify(item)) === fingerprint)
-    if (!section || ('document' in section
-      && !await rt.readSection(section.document, section.heading, section.revision, signal).catch(() => undefined))) {
+  const approved = req.approvedRefs ?? []
+  const unchanged = () => {
+    const current = domain.table('evidence').get(req.peerOu) ?? []
+    return current.length === approved.length && current.every((ref, index) => ref === approved[index])
+  }
+  const catalog = () => new Map(publishedFor(rt, req.peerOu).map(item => [draftDigest(JSON.stringify(item)), item]))
+  if (!unchanged()) return { status: 'refused', reason: 'knowledge_unavailable' }
+  const sources = approved.length ? catalog() : undefined
+  const unsupported = new Set(businessFigures(req.draftText))
+  for (const fingerprint of approved) {
+    const section = sources?.get(fingerprint)
+    const text = section && await req.readSource?.(section).catch(() => undefined)
+    if (!text || denied(rt, text)) {
       await notifyOwner(rt, '资料版本或权限无法核实，草稿未发送，请检查飞书原文。')
       return { status: 'refused', reason: 'knowledge_unavailable' }
     }
+    if (unsupported.size) for (const value of businessFigures(text)) unsupported.delete(value)
+  }
+  if (unsupported.size) {
+    await notifyOwner(rt, '已核对的资料无法支持草稿中的金额、百分比或工作日数，未发送，请在原聊天中核实。')
+    return { status: 'refused', reason: 'unsupported_figure' }
   }
   const [latest] = await provider.history(req.chatId, 1, signal)
   if (latest?.senderId === rt.ownerOpenId) return { status: 'refused', reason: 'owner_replied' }
@@ -732,14 +791,18 @@ async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: Abort
   if (denied(rt, req.draftText)) return { status: 'refused', reason: 'egress' }
 
   const { hour, day } = sendCounts(rt)
-  if (hour >= config.rateLimitPerHour) return { status: 'refused', reason: 'rate_hour' }
-  if (day >= config.rateLimitPerDay) return { status: 'refused', reason: 'rate_day' }
+  if (hour >= config.rateLimitPerHour || day >= config.rateLimitPerDay) {
+    await notifyOwner(rt, '已达到代答发送上限，本次没有发送，请在飞书原聊天中回复。')
+    return { status: 'refused', reason: hour >= config.rateLimitPerHour ? 'rate_hour' : 'rate_day' }
+  }
 
   // Consume the authorization before calling the channel. An ambiguous outcome must not reopen it.
   const pending = domain.table('pending')
   const row = pending.get(req.sourceMessageId)
   if (row?.peerOu !== req.peerOu || row.chatId !== req.chatId || !await pending.delete(req.sourceMessageId)) return { status: 'refused', reason: 'stale' }
   if (!allowsPeer(rt, req.peerOu)) return { status: 'refused', reason: 'cancelled' }
+  const available = approved.length ? catalog() : undefined
+  if (!unchanged() || !approved.every(ref => available?.has(ref))) return { status: 'refused', reason: 'knowledge_unavailable' }
   signal.throwIfAborted()
   const key = digest(req.sourceMessageId, req.draftText)
   const result = await provider.sendAsUser({ peerId: req.peerOu, text: req.draftText, idempotencyKey: key }, signal)
@@ -761,12 +824,7 @@ async function sendExclusive(rt: ImReplyRuntime, req: SendRequest, signal: Abort
     digest: draftDigest(req.draftText),
   })
 
-  try {
-    await ctx.im.send(brandString<ImChatKey>(config.ownerChatKey), h.markdown(`已代你回复 ${req.name}`))
-  } catch (_receiptFailed) {
-    // The peer already received the reply; a missing owner receipt is reported on the next `/im-reply status` only
-    // if the card path also failed, and retrying the send would duplicate the peer message.
-  }
+  await notifyOwner(rt, `已代你回复 ${req.name}`)
 
   return { status: 'sent', ...result.messageId === undefined ? {} : { messageId: result.messageId } }
 }
@@ -861,6 +919,9 @@ export async function runImReplyCommand(
           `代答总开关：${config.enabled ? '开' : '关'}（pollInterval ${config.pollIntervalMs}ms）`,
           `白名单：${domain.table('whitelist').size} 人`,
           `已暂停：${paused.length === 0 ? '（无）' : paused.join('、')}`,
+          ...rt.lastScan ? [`上次轮询等待 ${rt.lastScan.queueMs}ms，处理 ${rt.lastScan.elapsedMs}ms`] : [],
+          ...rt.syncFailed || rt.searchFailureNotified ? ['消息同步异常，正在重试。'] : [],
+          ...rt.deliveryFailed ? ['最近一次发送未确认，请核对原聊天。'] : [],
           `待处理入站：${domain.table('pending').size} 条`,
           `过去一小时已发 ${hour}/${config.rateLimitPerHour}，过去一天 ${day}/${config.rateLimitPerDay}`,
           rt.lastCardFailure.length === 0

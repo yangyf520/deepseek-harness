@@ -35,6 +35,11 @@ class MemoryTable<V> {
   keys(): IterableIterator<string> { return this.rows.keys() }
   get size(): number { return this.rows.size }
   async put(key: string, value: V): Promise<void> { this.rows.set(key, value) }
+  async update(key: string, transform: (value: V) => V): Promise<V> {
+    const next = transform(this.rows.get(key)!)
+    this.rows.set(key, next)
+    return next
+  }
   async delete(key: string): Promise<boolean> { return this.rows.delete(key) }
   async deleteMany(keys: readonly string[]): Promise<number> {
     let removed = 0
@@ -124,6 +129,7 @@ function harness(overrides: Partial<ImReplyConfig> = {}) {
           return undefined
         },
       },
+      chat: () => ({ ref: { type: 'direct' } }),
       async send(chat: string) { replies.push(chat); return { status: 'confirmed' } },
     },
   } as unknown as Context
@@ -239,6 +245,32 @@ describe('im-reply safety', () => {
     await runTick(h.rt, signal)
     expect(h.delivered).toEqual(['om_2'])
     expect(h.tables.pending.size).toBe(1)
+  })
+
+  it('starts a clean session after renewed consent even with no outstanding draft', async () => {
+    const h = harness()
+    h.rt.preferences = { owner: 'ou_owner', chat: 'oc_owner', excluded: [], enabled: true, scope: 'selected', since: 10 }
+    await h.tables.whitelist.put('ou_alice', { openId: 'ou_alice', name: 'Alice' })
+    h.inbound.push(dm({ messageId: 'om_1', senderId: 'ou_alice', createTimeMs: 12, text: '旧内容' }))
+    await runTick(h.rt, signal)
+    await h.tables.pending.delete('om_1')
+    const reset = vi.spyOn(h.rt.ctx.im.sessions, 'reset')
+    h.rt.preferences.since = 15
+    h.inbound.push(dm({ messageId: 'om_2', senderId: 'ou_alice', sequence: 2, createTimeMs: 18, text: '新问题' }))
+    await runTick(h.rt, signal)
+    expect(reset).toHaveBeenCalledWith('im-reply:ou_alice', 'reply-context-refresh')
+    expect(h.prompts[1]).not.toContain('旧内容')
+    expect(h.prompts[1]).toContain('新问题')
+  })
+
+  it.each(['image', 'file', 'audio', 'video', 'mixed'] as const)('hands %s to the owner without forwarding content', async (attachment) => {
+    const h = harness()
+    await h.tables.whitelist.put('ou_alice', { openId: 'ou_alice', name: 'Alice' })
+    h.inbound.push(dm({ messageId: 'om_1', senderId: 'ou_alice', attachment, text: '' }))
+    await runTick(h.rt, signal)
+    expect(h.replies).toEqual([h.rt.config.ownerChatKey])
+    expect(h.delivered).toEqual([])
+    expect(h.sent).toEqual([])
   })
 
   it('ends the current exchange when the owner replies', async () => {
@@ -366,15 +398,18 @@ describe('im-reply safety', () => {
       ctx.waterfall('approval/request', req, async () => 'unavailable' as const))
     const tool = createImReplyTool(rt, owner)
     const exec = { agent: { session: { id: 'sess_im-reply:ou_alice' } }, signal, callId: 'c1' } as never
-    const args = { source_message_id: 'om_1', draft_text: '收到' }
+    const args = { source_message_id: 'om_1', draft_text: '先确认报错发生在哪一步。\n方便提供脱敏后的错误码吗？' }
     const result = tool.execute(args, exec)
     await vi.waitFor(() => { expect(send).toHaveBeenCalled() })
+    const card = JSON.stringify(send.mock.calls[0]?.[1])
+    expect(card).toContain('确认发送')
+    expect(card).toContain('拒绝')
     const id = send.mock.calls[0]?.[2]?.operationId?.split(':').at(-1)
     expect(id).toBeTruthy()
     expect(h.sent).toEqual([])
     const click = () => {
       ctx.emit('im/button', {
-        user: { id: 'ou_owner' }, chat: { key: rt.config.ownerChatKey }, data: JSON.stringify({ id, decision: 'allow' }),
+        user: { id: 'ou_owner' }, chat: { key: rt.config.ownerChatKey, ref: { type: 'direct' } }, data: JSON.stringify({ id, decision: 'allow' }),
       } as never)
     }
     click()
@@ -383,7 +418,7 @@ describe('im-reply safety', () => {
     await runTick(rt, signal)
     expect(h.tables.pending.size).toBe(0)
     expect(h.tables.sent.size).toBe(1)
-    expect(h.sent).toEqual([{ peerId: 'ou_alice', text: '收到' }])
+    expect(h.sent).toEqual([{ peerId: 'ou_alice', text: args.draft_text }])
     expect(h.replies).toEqual([rt.config.ownerChatKey, rt.config.ownerChatKey])
   })
 
@@ -487,14 +522,21 @@ describe('im-reply safety', () => {
     const controller = new AbortController()
     const receipt = Promise.withResolvers<{ status: 'confirmed' | 'failed' }>()
     const send = vi.spyOn(ctx.im, 'send').mockReturnValue(receipt.promise)
+    vi.spyOn(ctx.im, 'chat').mockReturnValueOnce(undefined)
+    await expect(ctx.waterfall('approval/request', {
+      agent: { session: { id: 'sess_a' } }, toolName: 'dm_reply', callId: 'missing', signal: controller.signal,
+    } as never, async () => 'unavailable' as const)).resolves.toBe('unavailable')
+    expect(send).not.toHaveBeenCalled()
     const result = ctx.waterfall('approval/request', {
       agent: { session: { id: 'sess_a' } }, toolName: 'dm_reply', callId: 'c1', signal: controller.signal,
     } as never, async () => 'unavailable' as const)
     const id = send.mock.calls[0]?.[2]?.operationId?.split(':').at(-1)
     expect(id).toBeTruthy()
-    const click = (user: string, chat: string, decision: string) => {
-      ctx.emit('im/button', { user: { id: user }, chat: { key: chat }, data: JSON.stringify({ id, decision }) } as never)
+    const click = (user: string, chat: string, decision: string, type = 'direct', isBot = false) => {
+      ctx.emit('im/button', { user: { id: user, isBot }, chat: { key: chat, ref: { type } }, data: JSON.stringify({ id, decision }) } as never)
     }
+    click('ou_owner', rt.config.ownerChatKey, 'deny', 'group')
+    click('ou_owner', rt.config.ownerChatKey, 'deny', 'direct', true)
     click('ou_alice', rt.config.ownerChatKey, 'deny')
     click('ou_owner', 'other', 'deny')
     click('ou_owner', rt.config.ownerChatKey, 'allow')
@@ -554,6 +596,7 @@ describe('published Feishu sections and private drafts', () => {
     const [, read] = knowledgeTools(() => sections, async () => '资料原文', 2)
     expect(await read.execute({ ref: entry.ref }, exec)).toBe(
       '{"source":"已发布资料","ref":"license","title":"离线激活","revision":3,"content":"资料","truncated":true,"nextOffset":2}')
+    expect(await read.execute({ ref: entry.ref, offset: 4 }, exec)).toContain('没有可用资料')
     sections.push({ ...entry, document: 'other' })
     expect(await read.execute({ ref: entry.ref }, exec)).toContain('没有可用资料')
   })
@@ -565,6 +608,78 @@ describe('published Feishu sections and private drafts', () => {
     await runTick(h.rt, signal)
     return h
   }
+
+  it.each([
+    ['请联系[待填写]。', 'unfinished'], ['你好，{{姓名}}', 'unfinished'],
+    ['<think>内部推理</think>收到', 'owner_review'], ['核对\u202e金额', 'owner_review'],
+    ['我保证明天交付。', 'owner_review'], ['我已批准申请。', 'owner_review'],
+    ['We have refunded your order.', 'owner_review'],
+  ])('holds unsafe or unfinished drafts before approval: %s', async (draft_text, reason) => {
+    const h = await question()
+    const owner = approval('allowed-once')
+    const request = vi.spyOn(owner, 'request')
+    expect(await createImReplyTool(h.rt, owner).execute({ ...args, draft_text }, exec)).toMatchObject({ reason })
+    expect(request).not.toHaveBeenCalled()
+    expect(h.sent).toEqual([])
+  })
+
+  it.each(['目前无法保证周五上线，需要负责人确认。', '请先确认版本号。👩‍💻', '方便提供脱敏后的错误码吗？'])(
+    'preserves approved clarifications verbatim: %s', async (draft_text) => {
+      const h = await question()
+      const tool = createImReplyTool(h.rt, approval('allowed-once'))
+      expect(await tool.execute({ ...args, draft_text }, exec)).toMatchObject({ status: 'sent' })
+      expect(h.sent).toMatchObject([{ peerId: 'ou_alice', text: draft_text }])
+    })
+
+  it('refuses an approval if its evidence list was cleared while waiting', async () => {
+    const h = await question()
+    vi.spyOn(h.rt, 'readSection').mockResolvedValue('先选择离线激活。')
+    const [, read] = privateKnowledgeTools(h.rt)
+    expect(await read.execute({ ref: 'license' }, exec)).toContain('先选择离线激活')
+    const owner = approval('allowed-once')
+    vi.spyOn(owner, 'request').mockImplementationOnce(async () => {
+      await h.tables.evidence.delete('ou_alice')
+      return 'allowed-once' as const
+    })
+    expect(await createImReplyTool(h.rt, owner).execute(args, exec)).toMatchObject({ reason: 'knowledge_unavailable' })
+    expect(h.sent).toEqual([])
+  })
+
+  it('retains the first search window through history failures and recovers on retry', async () => {
+    const h = harness()
+    await h.tables.whitelist.put('ou_alice', { openId: 'ou_alice', name: 'Alice' })
+    h.inbound.push(dm({ messageId: 'om_1', senderId: 'ou_alice', text: '如何激活？' }))
+    const search = vi.spyOn(h.rt.provider, 'searchInbound')
+    vi.spyOn(h.rt.provider, 'history').mockRejectedValueOnce(new Error('offline'))
+    await runTick(h.rt, signal)
+    expect(h.rt.syncFailed).toBe(true)
+    expect(h.tables.cursor.get('poll')).toBeDefined()
+    await runTick(h.rt, signal)
+    expect(search.mock.calls[1]![0].since).toBe(search.mock.calls[0]![0].since)
+    expect(h.rt.syncFailed).toBe(false)
+    expect(h.tables.pending.size).toBe(1)
+  })
+
+  it('retains both references on parallel reads and verifies whole figures before sending', async () => {
+    const h = await question()
+    h.rt.config.knowledge.push({ ...entry, ref: 'price', title: '费用', heading: 'price' })
+    vi.spyOn(h.rt, 'readSection').mockImplementation(async (_, heading) => heading === 'price' ? '1,000 元' : '税率 15%')
+    const [, read] = privateKnowledgeTools(h.rt)
+    await Promise.all(['license', 'price'].map(ref => read.execute({ ref }, exec)))
+    expect(h.tables.evidence.get('ou_alice')).toHaveLength(2)
+    const tool = createImReplyTool(h.rt, approval('allowed-once'))
+    expect(await tool.execute({ ...args, draft_text: '费用 1000元，税率１５％。' }, exec)).toMatchObject({ status: 'sent' })
+  })
+
+  it.each(['税率为 5%。', '费用为100元。', '预计 3 个工作日。'])('holds unsupported figures: %s', async (draft_text) => {
+    const h = await question()
+    vi.spyOn(h.rt, 'readSection').mockResolvedValue('税率 15%，费用 1100 元。')
+    const [, read] = privateKnowledgeTools(h.rt)
+    await read.execute({ ref: 'license' }, exec)
+    const tool = createImReplyTool(h.rt, approval('allowed-once'))
+    expect(await tool.execute({ ...args, draft_text }, exec)).toMatchObject({ reason: 'unsupported_figure' })
+    expect(h.sent).toEqual([])
+  })
 
   it('shares only explicit publications across Web and whitelisted peers of this owner', async () => {
     const h = await question()
@@ -608,8 +723,11 @@ describe('published Feishu sections and private drafts', () => {
     const ref = publishedFor(h.rt)[0]!.ref
     const [, read] = privateKnowledgeTools(h.rt)
     expect(await read.execute({ ref }, exec)).toContain(input.solution)
+    const row = h.tables.pending.get('om_1')!
     files.set('/tmp/shared/' + ref + '.md', '未审核正文')
     expect(await read.execute({ ref }, exec)).toContain('没有可用资料')
+    expect(await createImReplyTool(h.rt, owner).execute(args, exec)).toMatchObject({ reason: 'knowledge_unavailable' })
+    await h.tables.pending.put('om_1', row)
     await runImReplyCommand(h.rt, 'unpublish 激活排查', signal)
     expect(publishedFor(h.rt)).toEqual([])
     expect(await createImReplyTool(h.rt, owner).execute(args, exec)).toMatchObject({ reason: 'knowledge_unavailable' })
@@ -644,7 +762,16 @@ describe('published Feishu sections and private drafts', () => {
     const owner = approval('allowed-once')
     const request = vi.spyOn(owner, 'request')
     expect(await createImReplyTool(h.rt, owner).execute(args, exec)).toMatchObject({ reason: 'knowledge_unavailable' })
-    expect(request.mock.calls[0]?.[0].reason).toContain('离线激活 v3')
+    expect(request.mock.calls[0]?.[0].reason).toMatchInlineSnapshot(`
+      "来自 Alice 的最新私信
+      │ 如何激活？
+
+      核对资料（仅你可见）
+      离线激活 v3
+
+      将发送给 Alice 的正文
+      先选择离线激活。"
+    `)
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(h.sent).toEqual([])
   })
@@ -754,7 +881,8 @@ it('binds settings to the web identity, requires consent and retires pending rep
   expect(gate.replyFor('cli_wrong', 'ou_owner')).toBeUndefined()
   const handle = gate.replyFor('cli_x', 'ou_owner')
   if (!handle) throw new Error('Missing settings')
-  expect(await handle({ action: 'status' })).toMatchObject({ enabled: false, scope: 'all' })
+  expect(await handle({ action: 'status' })).toMatchObject({ enabled: false, scope: 'selected' })
+  await handle({ action: 'scope', scope: 'all', consent: true })
   await expect(handle({ action: 'enable' })).rejects.toThrow('Consent')
   await handle({ action: 'scope', scope: 'selected', consent: true })
   expect(await handle({ action: 'enable' })).toMatchObject({ running: false, bound: false, scope: 'selected' })
@@ -793,13 +921,17 @@ it('binds settings to the web identity, requires consent and retires pending rep
   const approval = Promise.withResolvers<undefined>()
   lark.login = () => approval.promise
   expect(await handle({ action: 'authorize' })).toMatchObject({ pending: true, enabled: false })
-  expect(await handle({ action: 'scope', scope: 'all', consent: true })).toMatchObject({ pending: true, scope: 'all' })
+  await expect(handle({ action: 'scope', scope: 'all', consent: true })).rejects.toThrow('Authorization in progress')
+  expect(await handle({ action: 'poll' })).toMatchObject({ pending: true, scope: 'selected' })
   await expect(handle({ action: 'search', query: '甲' })).rejects.toThrow('Sign in')
   approval.resolve(undefined)
   await vi.waitFor(async () => {
     expect(await handle({ action: 'status' })).toMatchObject({ pending: false, enabled: false, running: false })
   })
   expect(await handle({ action: 'search', query: '甲' })).toMatchObject({ results: [{ name: '甲' }] })
+  vi.spyOn(rt.provider, 'authStatus').mockResolvedValue({ connected: true, openId: 'ou_owner', contacts: false })
+  await expect(handle({ action: 'add', scope: 'selected', openId: 'ou_a' })).rejects.toThrow('Search again')
+  await expect(handle({ action: 'search', query: '甲' })).rejects.toThrow('Sign in')
 })
 
 it('binds the verified owner without a message and waits for a writable approval route', async () => {
@@ -980,7 +1112,7 @@ it('enrolls signed cloud owners once, restores their settings and scopes Web kno
     const section = { ref: 'faq', title: '入门', owner: '*', peer: '*', document: 'doc', heading: 'intro', revision: 1 }
     await mountReply(ctx, Config({
       enabled: true, webOwners: ['*'], ownerChatKey: 'lark:cli_x|auto', cwd: '/tmp', provider: 'mock', model: 'mock',
-      knowledgeMaxChars: 11,
+      accountConcurrency: 2, knowledgeMaxChars: 11,
       knowledge: [section, { ...section, ref: 'onlyA', owner: 'ou_a' }, { ...section, ref: 'peerOnly', peer: 'ou_c' }],
     }))
     return { ctx, gate, presets, tools }
@@ -994,14 +1126,25 @@ it('enrolls signed cloud owners once, restores their settings and scopes Web kno
     await expect(first({ action: 'invalid' })).rejects.toThrow()
     expect(ctx.imReply.accounts.size).toBe(0)
     const statuses = await Promise.all([first({ action: 'status', owner: 'ou_b' }), first({ action: 'status' })])
-    expect(statuses[0]).toMatchObject({ enabled: false, account: 'ou_a', scope: 'all' })
+    expect(statuses[0]).toMatchObject({ enabled: false, account: 'ou_a', scope: 'selected' })
     expect(statuses[0]).toEqual(statuses[1])
     expect(await first({ action: 'documents' })).toMatchObject({ documents: true, enabled: false, pending: false })
     expect(cli.mock.calls.some(([args]) => args[1] === 'login')).toBe(false)
     expect(presets).toHaveLength(2)
     expect(presets).toContain('im-reply-knowledge')
-    await first({ action: 'scope', scope: 'selected', consent: true })
-    expect(await gate.replyFor('cli_x', 'ou_b')?.({ action: 'status' })).toMatchObject({ scope: 'all' })
+    await first({ action: 'scope', scope: 'all', consent: true })
+    expect(await gate.replyFor('cli_x', 'ou_b')?.({ action: 'status' })).toMatchObject({ scope: 'selected' })
+    const accounts = [...ctx.imReply.accounts.values()]
+    expect(accounts).toHaveLength(2)
+    let active = 0
+    let peak = 0
+    const scans = Array.from({ length: 200 }, (_, index) => accounts[index % 2]!.poll!(async () => {
+      peak = Math.max(peak, ++active)
+      await Promise.resolve()
+      active--
+    }))
+    await Promise.all(scans)
+    expect(peak).toBe(2)
     const search = tools.get('knowledge_search')!
     const read = tools.get('knowledge_read')!
     const liveSearch = tools.get('feishu_docs_search')!
@@ -1058,7 +1201,7 @@ it('enrolls signed cloud owners once, restores their settings and scopes Web kno
   const restarted = await boot()
   try {
     expect(restarted.ctx.imReply.accounts.size).toBe(2)
-    expect(await restarted.gate.replyFor('cli_x', 'ou_a')?.({ action: 'status' })).toMatchObject({ scope: 'selected' })
+    expect(await restarted.gate.replyFor('cli_x', 'ou_a')?.({ action: 'status' })).toMatchObject({ scope: 'all' })
   } finally {
     await restarted.ctx.fiber.dispose()
   }

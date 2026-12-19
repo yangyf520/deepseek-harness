@@ -9,6 +9,12 @@
   ],
   "references": [
     {
+      "path": "../../../vendor/im/adapter-lark"
+    },
+    {
+      "path": "../im-reply"
+    },
+    {
       "path": "../../../vendor/cordis"
     }
   ]

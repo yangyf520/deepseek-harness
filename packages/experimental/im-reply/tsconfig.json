@@ -13,6 +13,9 @@
       "path": "../../../vendor/cordis"
     },
     {
+      "path": "../../../vendor/im/adapter-lark"
+    },
+    {
       "path": "../../../vendor/im/core"
     },
     {

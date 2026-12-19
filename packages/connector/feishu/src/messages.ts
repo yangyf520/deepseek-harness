@@ -18,6 +18,8 @@ export interface DmMessage {
   senderName: string
   /** Extracted plain text; empty when the body carries no readable text. */
   text: string
+  /** Unread media is routed to the owner without its resource keys or a partial caption. */
+  attachment?: 'image' | 'file' | 'audio' | 'video' | 'mixed'
   /** Epoch ms the channel stamps the message; 0 when it reports no readable time. */
   createTimeMs: number
   /** Position within this chat. */
@@ -34,7 +36,7 @@ export interface SendResult {
 
 /** Only a verified user with a nonempty open ID can own a direct-message operation. */
 export type DmAuthStatus =
-  | { connected: true; openId: string; userName?: string; documents?: boolean; replies?: boolean }
+  | { connected: true; openId: string; userName?: string; documents?: boolean; replies?: boolean; contacts?: boolean }
   | { connected: false; reason: 'unavailable' | 'unverified' }
 
 /** User-authorized Feishu private-message operations. */
@@ -46,7 +48,7 @@ export interface DmProvider {
   /**
    * Search inbound private messages at or after `since`, optionally restricted to `senderIds`.
    * @param opts.pageSize - messages per channel page.
-   * @param opts.maxPages - channel pages to follow, default one; a caller that must drain its whole window passes more.
+   * @param opts.maxPages - pages per CLI invocation. Values above one drain continuation tokens under a shared deadline.
    */
   searchInbound(
     opts: { since: string; senderIds: readonly string[]; chatId?: string | undefined; pageSize: number; maxPages?: number | undefined },
@@ -66,14 +68,15 @@ export interface DmProvider {
 }
 
 /** Feishu object ids (open/user/chat/message/client) that must never appear in an outbound reply. */
-const FEISHU_ID = /(?:ou|om|oc|cli)_[0-9a-zA-Z]/
+const FEISHU_ID = /(?:ou|om|oc|cli|\bimg|\bfile)_[0-9a-zA-Z]/u
 
 /** Reads a plain-text body out of a Feishu message content field (a JSON string for `text`/`post`). */
 function extractText(content: unknown): string {
   if (typeof content !== 'string') return ''
   let parsed: unknown
   try { parsed = JSON.parse(content) } catch (_notJson) { return content }
-  if (parsed !== null && typeof parsed === 'object' && 'text' in parsed) {
+  if (parsed === null || typeof parsed !== 'object') return content
+  if ('text' in parsed) {
     const text = parsed.text
     if (typeof text === 'string') return text
   }
@@ -126,13 +129,13 @@ const searchItemSchema = zod.looseObject({
  * top-level `messages` list is accepted for a CLI that returns the items unwrapped. With `--page-all` the CLI
  * concatenates the pages it followed into that same list.
  */
-const searchSchema = zod.looseObject({
-  data: zod.looseObject({ messages: zod.array(searchItemSchema).optional() }).optional(),
+const messagePage = zod.looseObject({
+  has_more: zod.boolean().optional(),
+  page_token: zod.string().nullish(),
   messages: zod.array(searchItemSchema).optional(),
 })
 
-/** Envelope of `+chat-messages-list`, on the same container key the search command uses. */
-const historySchema = searchSchema
+const searchSchema = messagePage.extend({ data: messagePage.optional(), ok: zod.literal(true).optional() })
 
 /** Envelope of `+messages-send` — the created message id when the send succeeded. */
 const sendSchema = zod.looseObject({
@@ -143,22 +146,39 @@ const sendSchema = zod.looseObject({
   error: zod.union([zod.string(), zod.looseObject({ type: zod.string().optional(), message: zod.string().optional() })]).optional(),
 })
 
+function attachmentKind(type: string | undefined, content: unknown): DmMessage['attachment'] {
+  switch (type) {
+    case 'image':
+    case 'file':
+    case 'audio':
+    case 'video': return type
+    case 'media': return 'video'
+    case 'folder': return 'file'
+    default:
+      if (typeof content === 'string' && /\]\(img_|<(?:audio|video|file|folder|media|img)\b|"(?:image|file)_key"\s*:/iu.test(content)) return 'mixed'
+      return undefined
+  }
+}
+
 /** Map one validated search item to a normalized inbound message, or `undefined` when it lacks required ids. */
 function normalize(item: zod.infer<typeof searchItemSchema>): DmMessage | undefined {
   const messageId = item.message_id
   const chatId = item.chat_id
   const senderId = item.sender?.id
-  if (messageId === undefined || chatId === undefined || senderId === undefined) return undefined
+  if (!messageId || !chatId || !senderId) return undefined
   const position = item.message_position
   const sequence = typeof position === 'number' ? position : Number(position ?? 0)
   const senderName = item.sender?.name ?? ''
+  const attachment = attachmentKind(item.msg_type, item.content)
+  const readable = !attachment && (!item.msg_type || item.msg_type === 'text' || item.msg_type === 'post')
   return {
     messageId,
     chatId,
     senderId,
     senderType: item.sender?.sender_type ?? 'unknown',
     senderName,
-    text: item.msg_type && item.msg_type !== 'text' ? '' : extractText(item.content),
+    text: readable ? extractText(item.content) : '',
+    ...attachment && { attachment },
     createTimeMs: parseCreateTime(item.create_time),
     sequence: Number.isFinite(sequence) ? sequence : 0,
     deleted: item.deleted === true,
@@ -207,6 +227,13 @@ export function createLarkHandle(
   opts: {
     binDir: string | undefined
     commandTimeoutMs: number
+    queryApproval?: ((self: string, signal: AbortSignal) => Promise<unknown>) | undefined
+    web?: (() => {
+      canSearch?(): Promise<boolean>
+      token(): Promise<string | undefined>
+      login(offer: (link: string) => void, signal: AbortSignal): Promise<void>
+      logout(): Promise<void>
+    } | undefined) | undefined
     tenant?: (() => string | undefined) | undefined
     personal?: { appId: string; owner: string } | undefined
   },
@@ -216,7 +243,9 @@ export function createLarkHandle(
     program: PROGRAM, executable: cli.executable, commandTimeoutMs: opts.commandTimeoutMs,
   })
 
+  const web = () => opts.binDir === undefined ? opts.web?.() : undefined
   const personal = opts.personal
+  let usingWeb = false
   const profile = personal ? ['--profile', personal.owner] : []
   const replies = ['search:message', 'im:message.p2p_msg:get_as_user', 'im:message.send_as_user']
   const documents = ['docx:document:readonly', 'search:docs:read']
@@ -224,7 +253,16 @@ export function createLarkHandle(
 
   /** Run one command and parse its JSON stdout; errors omit arguments and private content. */
   async function runJson(args: readonly string[], signal: AbortSignal): Promise<unknown> {
-    const result = await runner.run([...args, ...profile], signal)
+    const userCommand = personal && (args[0] === 'im' || args[0] === 'contact')
+    const token = userCommand ? await web()?.token() : undefined
+    if (token) usingWeb = true
+    if (userCommand && usingWeb && !token) throw new Error('Feishu Web authorization unavailable')
+    const result = token && personal ? await runner.run(args, signal, { env: {
+      LARKSUITE_CLI_APP_ID: personal.appId, LARKSUITE_CLI_USER_ACCESS_TOKEN: token,
+      LARKSUITE_CLI_STRICT_MODE: 'user', LARKSUITE_CLI_BRAND: 'feishu',
+      LARKSUITE_CLI_APP_SECRET: '', LARKSUITE_CLI_TENANT_ACCESS_TOKEN: '', LARKSUITE_CLI_AUTH_PROXY: '',
+      LARKSUITE_CLI_PROFILE: '', LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE: '',
+    } }) : await runner.run([...args, ...profile], signal)
     if (result.exitCode !== 0) {
       throw new Error(`Feishu ${args[1]} exited ${String(result.exitCode ?? 'a signal')}`)
     }
@@ -239,25 +277,37 @@ export function createLarkHandle(
         '--chat-type', 'p2p', '--no-reactions', '--page-size', String(options.pageSize), '--format', 'json']
       if (options.senderIds.length > 0) args.push('--sender', options.senderIds.join(','))
       if (options.chatId !== undefined) args.push('--chat-id', options.chatId)
-      // Results come newest first, so a single page silently drops the older end of the window. The poll cursor then
-      // advances past those messages and they are never answered, so a caller that must drain its window asks for
-      // auto-pagination and the CLI follows `page_token` itself up to that page ceiling.
       const pages = options.maxPages ?? 1
       if (pages > 1) args.push('--page-all', '--page-limit', String(pages))
-      const parsed = searchSchema.parse(await runJson(args, signal))
-      const items = parsed.data?.messages ?? parsed.messages
-      if (!items) throw new Error('Missing Feishu search results')
-      const out: DmMessage[] = []
-      for (const item of items) {
-        const message = normalize(item)
-        if (message !== undefined) out.push(message)
+      const scan = AbortSignal.any([signal, AbortSignal.timeout(opts.commandTimeoutMs)])
+      const seen = new Set<string>()
+      const messages = new Map<string, DmMessage>()
+      let token: string | undefined
+      for (;;) {
+        scan.throwIfAborted()
+        const request = token ? [...args, '--page-token', token] : args
+        const parsed = searchSchema.parse(await runJson(request, scan))
+        scan.throwIfAborted()
+        const items = parsed.data?.messages ?? parsed.messages
+        if (!items) throw new Error('Missing Feishu search results')
+        for (const item of items) {
+          const message = normalize(item)
+          if (!message) throw new Error('Invalid Feishu search result')
+          if (!messages.has(message.messageId)) messages.set(message.messageId, message)
+        }
+        const more = parsed.data?.has_more ?? parsed.has_more
+        token = parsed.data?.page_token ?? parsed.page_token ?? undefined
+        if (pages === 1 || more === false || (more === undefined && !token && items.length < pages * options.pageSize)) {
+          return [...messages.values()]
+        }
+        if (!token?.trim() || seen.has(token)) throw new Error('Incomplete Feishu search window')
+        seen.add(token)
       }
-      return out
     },
     async history(chatId, limit, signal) {
-      const parsed = historySchema.parse(await runJson(
+      const parsed = searchSchema.parse(await runJson(
         ['im', '+chat-messages-list', '--as', 'user', '--chat-id', chatId,
-          '--order', 'desc', '--page-size', String(limit), '--format', 'json'],
+          '--order', 'desc', '--no-reactions', '--page-size', String(limit), '--format', 'json'],
         signal,
       ))
       const items = parsed.data?.messages ?? parsed.messages
@@ -282,6 +332,16 @@ export function createLarkHandle(
       return messageId ? { ok: true, messageId } : { ok: false, error: 'unknown_delivery' }
     },
     async authStatus(signal, feature = 'replies') {
+      const grant = feature === 'documents' ? undefined : web()
+      const access = await grant?.token().catch(() => null)
+      if (access === null || (feature !== 'documents' && usingWeb && !access)) return { connected: false, reason: 'unverified' }
+      if (personal && access) {
+        usingWeb = true
+        const contactsGranted = feature === 'identity' && grant?.canSearch ? await grant.canSearch() : undefined
+        const docs = feature === 'identity' && await provider.authStatus(signal, 'documents')
+        return { connected: true, openId: personal.owner, replies: true, documents: !!docs && docs.connected,
+          ...contactsGranted !== undefined && { contacts: contactsGranted } }
+      }
       const raw = await runJson(['auth', 'status', '--verify', '--json'], signal).catch(() => undefined)
       const status = accountStatusSchema.safeParse(raw)
       if (!status.success) return { connected: false, reason: 'unavailable' }
@@ -342,6 +402,8 @@ export function createLarkHandle(
     provider,
     async login(offer, signal, feature = 'replies') {
       if (!personal) throw new Error('Missing personal profile')
+      const grant = feature === 'replies' && web()
+      if (grant) return grant.login(offer, signal)
       await prepare(signal)
       const current = await provider.authStatus(signal, 'identity')
       if (current.connected && current[feature]) return
@@ -369,6 +431,8 @@ export function createLarkHandle(
       if (skipped.length) return { reason: 'optional', missing: skipped }
     },
     async logout(signal) {
+      const grant = web()
+      if (grant && await grant.token()) return grant.logout()
       if (!personal) throw new Error('Missing personal profile')
       if (opts.tenant) {
         const status = accountStatusSchema.parse(await runJson(['auth', 'status', '--json'], signal))
@@ -379,8 +443,9 @@ export function createLarkHandle(
     },
     async approvalChat(botOpenId, signal) {
       if (!personal || !botOpenId || botOpenId === personal.owner) return undefined
-      const raw = await runJson(['api', 'POST', '/open-apis/im/v1/chat_p2p/batch_query', '--as', 'bot',
-        '--params', JSON.stringify({ user_id_type: 'open_id' }), '--data', JSON.stringify({ chatter_ids: [personal.owner] })], signal)
+      const raw = opts.queryApproval ? await opts.queryApproval(botOpenId, signal)
+        : await runJson(['api', 'POST', '/open-apis/im/v1/chat_p2p/batch_query', '--as', 'bot',
+          '--params', JSON.stringify({ user_id_type: 'open_id' }), '--data', JSON.stringify({ chatter_ids: [personal.owner] })], signal)
       const result = zod.object({ data: zod.object({ p2p_chats: zod.array(zod.object({
         chat_id: zod.string().regex(/^oc_[a-zA-Z0-9_-]+$/u), chatter_id1: zod.string(), chatter_id2: zod.string(),
       })).length(1) }) }).safeParse(raw)

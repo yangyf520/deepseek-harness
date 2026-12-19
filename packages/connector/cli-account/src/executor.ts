@@ -33,6 +33,8 @@ export interface CliCommandResult {
 
 /** How long one command may run and who observes its output. */
 export interface CliRunOptions {
+  /** Private overrides for this child process only. */
+  env?: Record<string, string>
   /** Secret input passed to the child without placing it in arguments or command diagnostics. */
   readonly stdin?: string
   /** Whether the command waits for the user in a browser; it then gets a fixed 10-minute deadline instead of the command deadline. */
@@ -212,11 +214,11 @@ export class CliCommandExecutor {
     }
   }
 
-  private async collect(args: readonly string[], signal: AbortSignal, { onLine, stdin }: CliRunOptions): Promise<CliCommandResult> {
+  private async collect(args: readonly string[], signal: AbortSignal, { onLine, stdin, env }: CliRunOptions): Promise<CliCommandResult> {
     const executable = await this.subprocess.resolveExecutable(this.options.executable, undefined, signal)
     signal.throwIfAborted()
     const handle = this.subprocess.spawn({
-      argv: [executable, ...args], cwd: homedir(),
+      argv: [executable, ...args], cwd: homedir(), ...env && { env },
       stdio: { stdin: stdin === undefined ? 'ignore' : { data: stdin }, stdout: 'pipe', stderr: 'pipe' },
       graceMs: TERMINATE_GRACE_MS, signal,
     })
