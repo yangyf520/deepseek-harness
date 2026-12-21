@@ -31,7 +31,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用方式
 
-在已挂载 `dsh-im`、`dsh-feishu`、存储、命令、agent preset、subprocess 与 approval 的 IM 组合中挂载本插件。[IM 组合包](../im-bundle/README.zh.md) 会插入一条默认禁用的 `im-reply` 条目。
+在已挂载 `dsh-im`、`dsh-feishu`、存储、命令、agent preset、subprocess 与 approval 的 IM 组合中挂载本插件。[IM 组合包](../im-bundle/README.zh.md) 会插入一条 `enabled: false` 的 `im-reply` 条目。
 
 ### 何时选用
 
@@ -39,7 +39,7 @@ kind: "package-reference"
 
 ### 最小配置
 
-随附组合包默认禁用该条目。运维补丁提供必填字段，加载 `feishu` 连接器以便 lark-cli 以主人身份登录，并设置 `enabled: true`。
+随附组合包加载该条目但保持轮询关闭。运维补丁加载 `feishu` 连接器以便 lark-cli 以主人身份登录，并设置 `enabled: true`。单租户模式还需要 `ownerChatKey`。多租户模式从已登录租户解析主人会话。
 
 ```yaml
 - id: im-reply
@@ -49,6 +49,7 @@ kind: "package-reference"
     enabled: true
     ownerChatKey: lark:cli_example|oc_owner
     cwd: /absolute/workspace
+    # provider/model 可省略，省略时继承系统设置中的默认模型
     provider: deepseek-official
     model: deepseek-flash
 ```
@@ -56,10 +57,10 @@ kind: "package-reference"
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | 启动轮询、控制会话，并以主人身份发信 |
-| `ownerChatKey` | required | 接收确认卡片、回执与 `/im-reply` 的主人↔机器人私聊 |
-| `cwd` | required | 每个拟稿会话的工作目录 |
-| `provider` | required | 拟稿会话的模型提供方路由 |
-| `model` | required | 该路由上的模型 id |
+| `ownerChatKey` | `''` | 接收确认卡片、回执与 `/im-reply` 的主人↔机器人私聊。单租户模式必填；多租户模式从已登录租户解析 |
+| `cwd` | optional | 多租户模式使用登录用户的默认工作空间。单租户模式使用配置目录或进程目录 |
+| `provider` | optional | 拟稿会话的模型提供方路由。省略时继承系统默认模型 |
+| `model` | optional | 该路由上的模型 id。省略时继承系统默认模型 |
 | `agentPreset` | `im-reply` | 对话判断和拟稿使用的 preset |
 | `pollIntervalMs` | `30000` | 搜索节奏 |
 | `initialLookbackMs` | `900000` | 尚无游标时的首次扫描窗口 |
@@ -119,7 +120,7 @@ kind: "package-reference"
 <a id="further-exploration"></a>
 ## 进一步阅读
 
-- [IM 组合包](../im-bundle/README.zh.md) — 插入默认禁用 `im-reply` 条目的组合。
+- [IM 组合包](../im-bundle/README.zh.md) — 插入轮询关闭的 `im-reply` 条目的组合。
 - [IM 宿主服务](../im/README.zh.md) — 托管会话、投递与 `im_*` 工具。
 - [IM 会话命令](../im-session-commands/README.zh.md) — 主人会话上的 `/stop` 与 `/status`。
 - [实验性包组](../README.zh.md) — 本包的实验性状态。

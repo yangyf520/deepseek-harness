@@ -30,8 +30,8 @@ export function mountMonitor(
       || !isPersonal(session.key)) return
     const id = session.sessionId
     const live = im.sessions.of(id)
-    if (!live || live.key !== session.key || live.bindings.length !== 1) return
-    const [binding] = live.bindings
+    if (!live || live.key !== session.key || live.bindings !== undefined && live.bindings.length !== 1) return
+    const [binding] = live.bindings ?? [{ home: true, writable: true, chat: live.chat }]
     if (!binding?.home || !binding.writable || binding.chat !== trigger.chat.key) return
 
     const message = progress ? '任务仍在处理中，请勿重复提交。'

@@ -93,10 +93,12 @@
     # working directory, and the `feishu` connector row loaded (it installs
     # lark-cli and owns the CLI login the proxy answers as), so an operator
     # patch supplies its full `config` and drops `disabled` to enable it. The
-    # owner is the account logged into lark-cli — no identifier is hand-copied;
-    # `larkBinDir` only overrides where the executable lives. An operator patch
-    # adds the required `ownerChatKey`, `cwd`, `provider` and `model` alongside
-    # `enabled: true`.
+    # owner identity and the owner↔bot control chat are resolved from the
+    # authenticated tenant. An operator patch only needs `enabled: true` and
+    # `cwd` for multi-tenant self-service. `provider` and `model` are optional
+    # and inherit the system default model.
     - id: im-reply
       name: '@deepseek-ai/dsh-im-reply'
-      disabled: true
+      disabled: false
+      config:
+        enabled: false

@@ -61,6 +61,7 @@ async function ensureControlSession(rt: ImReplyRuntime): Promise<void> {
  */
 export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> {
   if (Boolean(config.provider) !== Boolean(config.model)) throw new Error('代答提供商和模型需要同时配置或同时省略')
+  if (!config.webOwners.length && !config.ownerChatKey) throw new Error('单租户模式需要配置 ownerChatKey')
   for (const dir of [config.sharedWikiDir, config.supportSkillDir]) {
     if (dir && !isAbsolute(dir)) throw new Error('私信共享 Wiki 和技能目录需要绝对路径')
   }
@@ -70,7 +71,9 @@ export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> 
     await mount(ctx, config, accounts)
     return
   }
-  const appId = /^lark:(cli_[a-zA-Z0-9_-]+)\|auto$/u.exec(config.ownerChatKey)?.[1]
+  const configuredAppId = /^lark:(cli_[a-zA-Z0-9_-]+)\|auto$/u.exec(config.ownerChatKey)?.[1]
+  const detectedAppId = ctx.im.status().bots.find(bot => bot.id.startsWith('lark:cli_'))?.id.match(/^lark:(cli_[a-zA-Z0-9_-]+)\|/u)?.[1]
+  const appId = configuredAppId ?? detectedAppId
   const local = process.env.DSH_MULTI_TENANT === 'false'
   const selfService = config.webOwners.length === 1 && config.webOwners[0] === '*'
   if (!appId || !config.enabled || (local && (selfService || config.webOwners.length > 1))

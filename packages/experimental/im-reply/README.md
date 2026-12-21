@@ -25,7 +25,7 @@ The agent reviews each whitelisted Feishu conversation in an isolated session. I
 <a id="use-this-package"></a>
 ## Use this package
 
-Mount the plugin in an IM composition that already has `dsh-im`, `dsh-feishu`, storage, commands, agent presets, subprocess, and approval. The [IM bundle](../im-bundle/README.md) inserts a disabled `im-reply` row.
+Mount the plugin in an IM composition that already has `dsh-im`, `dsh-feishu`, storage, commands, agent presets, subprocess, and approval. The [IM bundle](../im-bundle/README.md) inserts an `im-reply` row with `enabled: false`.
 
 ### When to choose it
 
@@ -33,7 +33,7 @@ Choose it when one owner wants drafted replies to selected colleagues' private m
 
 ### Minimal configuration
 
-The shipped bundle leaves the row disabled. An operator patch supplies the required fields, loads the `feishu` connector so lark-cli can log in as the owner, and sets `enabled: true`.
+The shipped bundle loads the row with polling off. An operator patch loads the `feishu` connector so lark-cli can log in as the owner, and sets `enabled: true`. Standalone mode also needs `ownerChatKey`. Tenant mode resolves the owner chat from the authenticated tenant.
 
 ```yaml
 - id: im-reply
@@ -43,6 +43,7 @@ The shipped bundle leaves the row disabled. An operator patch supplies the requi
     enabled: true
     ownerChatKey: lark:cli_example|oc_owner
     cwd: /absolute/workspace
+    # Omit provider/model to inherit the system default model
     provider: deepseek-official
     model: deepseek-flash
 ```
@@ -50,10 +51,10 @@ The shipped bundle leaves the row disabled. An operator patch supplies the requi
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Starts polling, the control session, and owner-identity sends |
-| `ownerChatKey` | required | Owner↔bot direct chat that receives cards, receipts, and `/im-reply` |
-| `cwd` | required | Working directory of every drafting session |
-| `provider` | required | Model-provider route of the drafting session |
-| `model` | required | Model id on that route |
+| `ownerChatKey` | `''` | Owner↔bot direct chat that receives cards, receipts, and `/im-reply`. Required in standalone mode; tenant mode resolves it from the authenticated tenant |
+| `cwd` | optional | Tenant mode uses the logged-in user workspace. Standalone mode uses the configured or process working directory |
+| `provider` | optional | Model-provider route. Omit it to inherit the system default model |
+| `model` | optional | Model id on that route. Omit it to inherit the system default model |
 | `agentPreset` | `im-reply` | Preset for conversation decisions and drafts |
 | `pollIntervalMs` | `30000` | Search cadence |
 | `initialLookbackMs` | `900000` | First-scan window when no cursor is stored |
@@ -113,7 +114,7 @@ Search discovers active peers. Each sync reads recent history once per active or
 <a id="further-exploration"></a>
 ## Further Exploration
 
-- [IM bundle](../im-bundle/README.md) — the composition that inserts the disabled `im-reply` row.
+- [IM bundle](../im-bundle/README.md) — the composition that inserts the `im-reply` row with polling off.
 - [IM host service](../im/README.md) — hosted sessions, deliveries, and `im_*` tools.
 - [IM session commands](../im-session-commands/README.md) — `/stop` and `/status` on the owner chat.
 - [Experimental group](../README.md) — experimental status of this package.

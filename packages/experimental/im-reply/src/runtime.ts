@@ -157,8 +157,8 @@ export function replyModel(rt: ImReplyRuntime): { provider: string; model: strin
 export const Config: z<Partial<ImReplyConfig>, ImReplyConfig> = z.object({
   webOwners: z.array(z.string().min(1)).default([]),
   enabled: z.boolean().default(false),
-  ownerChatKey: z.string().min(1),
-  cwd: z.string().min(1),
+  ownerChatKey: z.string().default(''),
+  cwd: z.string().min(1).default(process.cwd()),
   provider: z.string().min(1).required(false),
   model: z.string().min(1).required(false),
   agentPreset: z.string().default('im-reply'),

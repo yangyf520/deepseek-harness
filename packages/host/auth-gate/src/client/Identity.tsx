@@ -6,7 +6,7 @@
  */
 import { divided, note, section, SettingsCard, SettingsTab } from './SettingsTab.tsx'
 import { replyEn, ReplySettings, replyZh } from './ReplySettings.tsx'
-import { useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Button, IconMailUnreadOutlineRegular, IconCloseOutlineRegular, IconUserOutlineMedium, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -131,6 +131,8 @@ export interface IdentityPanelProps {
   onClose: () => void
 }
 
+function signOut(): void { globalThis.location.href = '/auth/logout' }
+
 /**
  * System settings panel: the shipped settings window's composition (title
  * seat, icon nav rail, scrollable options area, 800×800 panel on a blurred
@@ -159,7 +161,7 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
   const infoBody: ReactNode = (
     <SettingsTab title={t('infoTab')} hint={t('infoHint')} action={
       <Button variant="outline" size="sm" style={{ color: 'var(--dsw-alias-label-error)' }}
-        onClick={() => { globalThis.location.href = '/auth/logout' }}>{t('signOut')}</Button>
+        onClick={signOut}>{t('signOut')}</Button>
     }>
       {!user && <div role="status" style={note}>{t(failed ? 'unavailable' : 'loading')}</div>}
       {fields.length > 0 && <SettingsCard>
@@ -174,7 +176,7 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
   /** Nav rail entries; one entry per future settings tab. */
   const infoTab = { id: 'info', label: t('infoTab'), glyph: <IconUserOutlineMedium size={16} />, body: infoBody }
   const tabs: readonly { id: string; label: string; glyph: ReactNode; body: ReactNode }[] = [
-    infoTab, ...user ? [{ id: 'reply', label: t('reply'), glyph: <IconMailUnreadOutlineRegular size={16} />, body: <ReplySettings t={t} /> }] : [],
+    infoTab, { id: 'reply', label: t('reply'), glyph: <IconMailUnreadOutlineRegular size={16} />, body: <ReplySettings t={t} /> },
   ]
   const active = tabs.find(tab => tab.id === activeId) ?? infoTab
   return createPortal(
@@ -257,6 +259,7 @@ export type IdentityLauncherProps =
 export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps) {
   const { user, failed } = useIdentity((value: IdentitySnapshot) => value)
   const [open, setOpen] = useState(false)
+  const close = useCallback((): void => { setOpen(false) }, [])
   const label = user?.displayName || user?.englishName || user?.userId || t('loading')
   return (
     <>
@@ -284,7 +287,7 @@ export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps
           </span>}
         {wide && <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>}
       </button>
-      {open && <IdentityPanel t={t} user={user} failed={failed} onClose={() => { setOpen(false) }} />}
+      {open && <IdentityPanel t={t} user={user} failed={failed} onClose={close} />}
     </>
   )
 }
