@@ -46,8 +46,8 @@
       isolate:
         http: im
       config:
-        appId: !!js process.env.DSH_FEISHU_APP_ID
-        appSecret: !!js process.env.DSH_FEISHU_APP_SECRET
+        appId: !!js process.env.OAUTH_APP_ID
+        appSecret: !!js process.env.OAUTH_APP_SECRET
         cardStreaming: true
         callbacks: true
 
@@ -101,4 +101,5 @@
       name: '@deepseek-ai/dsh-im-reply'
       disabled: false
       config:
-        enabled: false
+        enabled: true
+        webOwners: ['*']

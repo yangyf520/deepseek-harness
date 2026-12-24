@@ -146,8 +146,8 @@ describe('IM bundle rows', () => {
 
   it('ships the Lark application with card streaming and the QQ adapter switched off', () => {
     expect(rows().find(row => row.id === 'im-feishu')?.config).toEqual({
-      appId: { __jsExpr: 'process.env.DSH_FEISHU_APP_ID' },
-      appSecret: { __jsExpr: 'process.env.DSH_FEISHU_APP_SECRET' },
+      appId: { __jsExpr: 'process.env.OAUTH_APP_ID' },
+      appSecret: { __jsExpr: 'process.env.OAUTH_APP_SECRET' },
       cardStreaming: true,
       callbacks: true,
     })

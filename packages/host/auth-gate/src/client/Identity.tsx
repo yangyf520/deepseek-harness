@@ -6,11 +6,14 @@
  */
 import { divided, note, section, SettingsCard, SettingsTab } from './SettingsTab.tsx'
 import { replyEn, ReplySettings, replyZh } from './ReplySettings.tsx'
-import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Button, IconMailUnreadOutlineRegular, IconCloseOutlineRegular, IconUserOutlineMedium, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconMailUnreadOutlineRegular, IconCloseOutlineRegular, IconUserOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+
+/** A true circle; the theme otherwise draws rounded corners as superellipses. */
+const circle = { borderRadius: '50%', cornerShape: 'round' }
 
 /** Copy for the auth gate's launcher and 用户管理 settings section. */
 export const zh = {
@@ -18,9 +21,9 @@ export const zh = {
   'nav': '个人设置',
   'loading': '加载中…',
   'unavailable': '无法读取用户信息',
-  'displayName': '中文姓名',
-  'englishName': '英文姓名',
-  'account': '用户账号',
+  'employeeNo': '工号',
+  'departmentName': '部门名称',
+  'departmentId': '部门编号',
   'role': '用户角色',
   'loginType': '登录类型',
   'roleAdmin': '管理员',
@@ -38,9 +41,9 @@ export const en: Record<keyof typeof zh, string> = {
   'nav': 'Personal settings',
   'loading': 'Loading…',
   'unavailable': 'User information unavailable',
-  'displayName': 'Chinese name',
-  'englishName': 'English name',
-  'account': 'Account',
+  'employeeNo': 'Employee ID',
+  'departmentName': 'Department',
+  'departmentId': 'Department ID',
   'role': 'Role',
   'loginType': 'Login type',
   'roleAdmin': 'Admin',
@@ -65,6 +68,14 @@ export interface IdentityUser {
   displayName?: string
   /** Latin-script name from the provider, absent when it carries none. */
   englishName?: string
+  /** Employer staff number used for allowlists, absent when the provider withheld it. */
+  employeeId?: string
+  /** Feishu `employee_no`, absent when the directory lookup did not return it. */
+  employeeNo?: string
+  /** Department names, absent when the directory lookup did not return them. */
+  departmentName?: string
+  /** Custom department numbers, absent when the directory lookup did not return them. */
+  departmentId?: string
   /** Provider avatar image URL, absent when the profile carries none. */
   avatarUrl?: string
   /** Tenant scope of this identity, absent in single-tenant deployments. */
@@ -144,7 +155,6 @@ function signOut(): void { globalThis.location.href = '/auth/logout' }
  */
 export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps): ReactNode {
   const panel = useRef<HTMLDivElement>(null)
-  useModalLayer(panel, true, onClose)
   const narrow = useSyncExternalStore(watchWidth, compact)
   const [activeId, setActiveId] = useState('info')
   const role = (value: IdentityUser | undefined): string | undefined =>
@@ -152,18 +162,28 @@ export function IdentityPanel({ t, user, failed, onClose }: IdentityPanelProps):
   const providerLabel = (value: IdentityUser | undefined): string | undefined =>
     value?.provider === undefined ? undefined : value.provider === 'feishu' ? t('providerFeishu') : value.provider
   const fields = [
-    [t('account'), user?.userId],
-    [t('englishName'), user?.englishName],
-    [t('displayName'), user?.displayName],
+    [t('employeeNo'), user?.employeeNo ?? user?.employeeId],
+    [t('departmentName'), user?.departmentName],
+    [t('departmentId'), user?.departmentId],
     [t('role'), role(user)],
     [t('loginType'), providerLabel(user)],
   ].filter(([, value]) => value)
+  const signOutButton = <Button variant="outline" size="sm" style={{ color: 'var(--dsw-alias-label-error)', flex: 'none' }}
+    onClick={signOut}>{t('signOut')}</Button>
   const infoBody: ReactNode = (
-    <SettingsTab title={t('infoTab')} hint={t('infoHint')} action={
-      <Button variant="outline" size="sm" style={{ color: 'var(--dsw-alias-label-error)' }}
-        onClick={signOut}>{t('signOut')}</Button>
-    }>
+    <SettingsTab title={t('infoTab')} hint={t('infoHint')} action={!user ? signOutButton : undefined}>
       {!user && <div role="status" style={note}>{t(failed ? 'unavailable' : 'loading')}</div>}
+      {user && <SettingsCard>
+        <div style={{ ...section, display: 'flex', alignItems: 'center', gap: 12 }}>
+          {user.avatarUrl
+            ? <img src={user.avatarUrl} alt="" style={{ width: 48, height: 48, ...circle, objectFit: 'cover', flex: 'none' }} />
+            : <span aria-hidden="true" style={{ width: 48, height: 48, ...circle, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: 'var(--dsw-alias-bg-layer-3,#22272e)' }}><IconUserOutlineMedium size={24} /></span>}
+          <strong style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {user.displayName || user.englishName || user.userId}
+          </strong>
+          <span style={{ marginInlineStart: 'auto' }}>{signOutButton}</span>
+        </div>
+      </SettingsCard>}
       {fields.length > 0 && <SettingsCard>
         {fields.map(([label, value], index) => <div key={label} style={{ ...(index ? divided : section),
           gridTemplateColumns: 'auto minmax(0,1fr)', alignItems: 'baseline' }}>
@@ -259,8 +279,11 @@ export type IdentityLauncherProps =
 export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps) {
   const { user, failed } = useIdentity((value: IdentitySnapshot) => value)
   const [open, setOpen] = useState(false)
+  const [avatarFailed, setAvatarFailed] = useState(false)
   const close = useCallback((): void => { setOpen(false) }, [])
-  const label = user?.displayName || user?.englishName || user?.userId || t('loading')
+  const label = t('nav')
+  const avatar = user?.avatarUrl !== undefined && user.avatarUrl !== '' && !avatarFailed
+  useEffect(() => { setAvatarFailed(false) }, [user?.avatarUrl])
   return (
     <>
       <button
@@ -268,7 +291,7 @@ export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps
         aria-label={t('nav')}
         aria-haspopup="dialog"
         aria-expanded={open}
-        onClick={() => { setOpen(true) }}
+        onClick={(event) => { event.stopPropagation(); setOpen(true) }}
         style={{
           display: 'flex', alignItems: 'center', gap: 8, width: '100%',
           padding: wide ? '8px 10px' : 0, justifyContent: wide ? 'flex-start' : 'center',
@@ -277,11 +300,11 @@ export function IdentityLauncher({ wide, t, useIdentity }: IdentityLauncherProps
           color: 'var(--dsw-alias-label-primary,#e8eaed)',
         }}
       >
-        {user?.avatarUrl !== undefined && user.avatarUrl !== ''
-          ? <img src={user.avatarUrl} alt="" style={{ width: 20, height: 20, borderRadius: '50%', objectFit: 'cover', flex: 'none' }} />
+        {avatar
+          ? <img src={user.avatarUrl} alt="" onError={() => { setAvatarFailed(true) }} style={{ width: 20, height: 20, ...circle, objectFit: 'cover', flex: 'none' }} />
           : <span aria-hidden="true" style={{
             flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-            width: 20, height: 20, borderRadius: '50%', background: 'var(--dsw-alias-bg-layer-3,#22272e)',
+            width: 20, height: 20, ...circle, background: 'var(--dsw-alias-bg-layer-3,#22272e)',
           }}>
             <IconUserOutlineMedium size={12} />
           </span>}

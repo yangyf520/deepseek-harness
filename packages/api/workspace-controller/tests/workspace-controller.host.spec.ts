@@ -642,6 +642,15 @@ describe('first-use Remote', () => {
     expect(await controller.initializeDefault(signal)).toEqual(result)
   })
 
+  it('uses a caller-scoped default directory before the Host Documents policy', async () => {
+    const { controller, ctx, root } = await harness({ systemDocuments: true })
+    const scoped = join(root, 'Alice English')
+    ctx.on('api-workspace/default-directory', () => Promise.resolve(scoped))
+    const result = await controller.initializeDefault(new AbortController().signal)
+    expect(result?.workspace.path).toBe(scoped)
+    expect(result?.workspace.title).toBe('Alice English')
+  })
+
   it('skips ineligible first use and propagates preparation failures', async () => {
     const { controller, ctx, root } = await harness()
     await ctx.workspaceRegistry.create(root)

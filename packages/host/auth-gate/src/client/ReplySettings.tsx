@@ -1,16 +1,28 @@
 /** Personal Feishu settings. Authorization secrets never enter browser storage. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, IconChevronDownOutlineRegular, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { QRCodeSVG } from 'qrcode.react'
+import { Button, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { control, divided, note, row, section, SettingsCard, SettingsTab } from './SettingsTab.tsx'
+
+/**
+ * Keep an absolute Feishu authorization URL, or resolve a Host-relative path.
+ * @param link - status link from `/auth/im-reply`.
+ * @returns an absolute URL the scanner can open.
+ */
+function authorizeHref(link: string): string {
+  return new URL(link, globalThis.location.origin).href
+}
 
 /** Chinese identity dictionary entries. */
 export const replyZh = {
   replyRelogin: '登录已过期或飞书应用已变更，请重新登录。',
   signInAgain: '重新登录',
   reply: '私信代答', replyHint: 'AI 为范围内的私信拟稿，你在飞书逐条确认后才发送。',
-  replyOff: '已关闭', replyOn: '运行中', replyAuth: '等待飞书确认，代答尚未开启。',
-  replyPopupBlocked: '浏览器拦截了授权窗口。', replyLink: '继续授权',
-  replyOffline: '机器人未连接，已暂停代答。', replyBlockedChat: '审批私聊未获准接入，请检查机器人配置。',
+  replyOff: '已关闭', replyOn: '运行中', replyRunning: '运行中', replyFailedShort: '失败了', replyAuthorizing: '授权中',
+  replyAuth: '等待飞书确认，代答尚未开启。',
+  replyScan: '用飞书扫描二维码完成授权。', replyQr: '飞书授权二维码', replyLink: '打开飞书授权',
+  replyAccountLabel: '飞书账号', replyAuthorized: '已授权', replyUnauthorized: '未授权', replyRevoke: '解除授权',
+  replyOffline: '机器人未连接，已暂停代答。', replyBlockedChat: '已开启发前审批，但还没有可用的飞书审批私聊',
   replyHow: '私聊飞书机器人，发送 /im-reply status。', replyRetry: '重试',
   replyError: '操作未确认，请重试。', replyMissing: '当前账号未配置代答，请联系部署者。', replyFailed: '授权未完成，请重试。',
   replyAccount: '账号不一致，请使用当前飞书账号授权。',
@@ -34,9 +46,13 @@ export const replyEn: Record<keyof typeof replyZh, string> = {
   replyRelogin: 'Session expired or Feishu app changed. Sign in again.',
   signInAgain: 'Sign in again',
   reply: 'Private replies', replyHint: 'AI drafts replies in scope. You approve each one in Feishu before sending.',
-  replyOff: 'Off', replyOn: 'Running', replyAuth: 'Waiting for Feishu confirmation. Replies are still off.',
-  replyPopupBlocked: 'Your browser blocked the authorization window.', replyLink: 'Continue authorization',
-  replyOffline: 'Replies paused while the bot is offline.', replyBlockedChat: 'Check the bot’s allowed chats and users.',
+  replyOff: 'Off', replyOn: 'Running', replyRunning: 'Running', replyFailedShort: 'Failed', replyAuthorizing: 'Authorizing',
+  replyAuth: 'Waiting for Feishu confirmation. Replies are still off.',
+  replyScan: 'Scan the QR code with Feishu to authorize.', replyQr: 'Feishu authorization QR code',
+  replyLink: 'Open Feishu authorization',
+  replyAccountLabel: 'Feishu account', replyAuthorized: 'Authorized', replyUnauthorized: 'Not authorized',
+  replyRevoke: 'Revoke authorization',
+  replyOffline: 'Replies paused while the bot is offline.', replyBlockedChat: 'Approval before sending is enabled, but no Feishu approval chat is linked.',
   replyHow: 'Send /im-reply status to the bot in a direct chat to link approvals.', replyRetry: 'Retry',
   replyError: 'Action unconfirmed. Try again.', replyMissing: 'Private replies are unavailable for this account. Contact your administrator.',
   replyFailed: 'Authorization incomplete. Check your account and permissions and retry.',
@@ -87,17 +103,11 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
   const [error, setError] = useState<'replyMissing' | 'replyError' | 'replySearchError' | 'replyRelogin'>()
   const [busy, setBusy] = useState(false)
   const [searched, setSearched] = useState(false)
-  const openOnReady = useRef(false)
-  const [popupBlocked, setPopupBlocked] = useState(false)
   const active = useRef<AbortController | null>(null)
   const run = useCallback(async (action: string, data: object = {}) => {
     if (active.current) {
       if (action === 'poll') return
       active.current.abort()
-    }
-    if (action !== 'poll') {
-      openOnReady.current = action === 'enable' || action === 'login'
-      setPopupBlocked(false)
     }
     const controller = new AbortController()
     active.current = controller
@@ -116,15 +126,6 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
       if (!response.ok) { setError(action === 'search' ? 'replySearchError' : 'replyError'); return }
       const status = await response.json() as Status
       if (controller.signal.aborted) return
-      if (!status.pending) openOnReady.current = false
-      if (openOnReady.current && status.link) {
-        openOnReady.current = false
-        const popup = window.open('about:blank', '_blank')
-        if (popup) {
-          popup.opener = null
-          popup.location.replace(status.link)
-        } else setPopupBlocked(true)
-      }
       if (action === 'poll') {
         setState(previous => previous?.account && previous.account === status.account && previous.scope === status.scope
           ? { ...status, results: previous.results } : status)
@@ -144,8 +145,9 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
     return () => { active.current?.abort(); active.current = null }
   }, [run])
   useEffect(() => {
-    if (busy || error || !state || state.failed || (!state.pending && !state.account)) return
-    const waiting = state.pending || (state.enabled && !state.running && state.binding !== 'blocked')
+    if (busy || error || !state || (!state.pending && !state.account && !state.failed && state.issue?.reason !== 'required')) return
+    const waiting = state.pending || state.failed || state.issue?.reason === 'required'
+      || (state.enabled && !state.running && state.binding !== 'blocked')
     const timer = setTimeout(() => { void run('poll') }, waiting ? 2000 : 30000)
     return () => { clearTimeout(timer) }
   }, [state, busy, error, run])
@@ -155,6 +157,7 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
         : !state.account ? 'replyFailed' : state.binding === 'offline' ? 'replyOffline' : state.binding === 'blocked' ? 'replyBlockedChat'
           : !state.bound ? 'replyHow' : state.draftFailed ? 'replyDraftFailed' : state.degraded || !state.running ? 'replyDegraded' : 'replyOn'
   const retry = error === 'replyError' || status === 'replyBlockedChat' || status === 'replyDegraded' || status === 'replyHow'
+    || status === 'replyFailed' || status === 'replyRequired'
   const canSearch = Boolean(state?.account && !state.pending && !state.issue?.missing.includes('contact:user:search'))
   const searchHint = canSearch
     ? state?.scope === 'selected' ? 'replySearchHint' : 'replyExcludeHint'
@@ -164,23 +167,55 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
   }
   const button = (label: keyof typeof replyZh, click: () => void) =>
     <Button variant="outline" size="sm" onClick={click}>{t(label)}</Button>
-  return <SettingsTab title={t('reply')} hint={t(state?.pending ? popupBlocked ? 'replyPopupBlocked' : 'replyAuth' : 'replyHint')}
-    busy={busy} action={(state || error === 'replyMissing') &&
-    <Switch label={t('reply')} disabled={!state || busy} checked={state?.enabled ?? false} onChange={(next) => {
-      if (next) enable('enable')
-      else void run('disable')
-    }} />
-    }>
+  const toggleReply = useCallback((next: boolean) => {
+    if (next) enable('enable')
+    else void run('disable')
+  }, [enable, run])
+  const replySwitch = (state || error === 'replyMissing') &&
+    <Switch label={t('reply')} disabled={!state || busy} checked={Boolean(state?.enabled && (state.account || state.pending))} onChange={toggleReply} />
+  const authorizeUrl = state?.pending && state.link ? authorizeHref(state.link) : ''
+  const accountActions = replySwitch && <div style={{ ...row, marginInlineStart: 'auto' }}>
+    {state?.account && <>
+      {button('replyLogin', () => enable('login'))}
+      {button('replyRevoke', () => void run('logout'))}
+    </>}
+    {replySwitch}
+  </div>
+  return <SettingsTab title={t('reply')} hint={t(state?.pending ? 'replyScan' : 'replyHint')}
+    busy={busy} action={!state && error === 'replyMissing' ? replySwitch : undefined}>
     {error && <div role="alert">{t(error)}</div>}
     {error === 'replyRelogin' && <a href="/auth/logout">{t('signInAgain')}</a>}
     {!state && busy && <div role="status">{t('loading')}</div>}
     {state && <>
-      {state.pending && popupBlocked && <a href={state.link} target="_blank" rel="noreferrer">{t('replyLink')}</a>}
+      {authorizeUrl && <SettingsCard>
+        <section style={section}>
+          <QRCodeSVG value={authorizeUrl} size={128} marginSize={4} level="M" role="img"
+            aria-label={t('replyQr')} title={t('replyQr')}
+            style={{ display: 'block', width: 128, maxWidth: '100%', height: 'auto', background: '#fff', borderRadius: 8 }} />
+          <div role="status" style={note}>{t('replyAuth')}</div>
+          <div style={{ ...row, justifyContent: 'space-between' }}>
+            <a href={authorizeUrl} target="_blank" rel="noreferrer">{t('replyLink')}</a>
+            {replySwitch}
+          </div>
+        </section>
+      </SettingsCard>}
+      {!state.pending && <SettingsCard>
+        <section style={section}>
+          <div style={{ ...row, justifyContent: 'space-between' }}>
+            <span style={{ flex: '1 1 210px' }}>
+              <strong>{t('replyAccountLabel')}</strong>
+              <span style={{ ...note, display: 'block', marginTop: 4 }}>
+                {state.account ? `${t('replyAuthorized')} · ${state.account}` : t('replyUnauthorized')}
+              </span>
+            </span>
+            {accountActions}
+          </div>
+        </section>
+      </SettingsCard>}
       {!state.pending && status !== 'replyOff' && <div style={row}>
         <span role="status" style={note}>{t(status)}</span>
         {retry && button('replyRetry', () => void run('status'))}
-        {state.enabled && (!state.account || state.failed || state.issue) &&
-          button('replyLogin', () => enable('login'))}
+        {!state.account && (state.failed || state.issue) && button('replyLogin', () => enable('login'))}
         {state.issue?.reason === 'optional' && <span style={note}>{t('replyOptional')}</span>}
         {state.issue?.missing.map(scope => <span key={scope}>{scope}</span>)}
       </div>}
@@ -198,9 +233,6 @@ export function ReplySettings({ t }: { t: (key: keyof typeof replyZh | 'loading'
               }}>
                 {(['all', 'selected'] as const).map(scope => <option key={scope} value={scope}>{t(scope)}</option>)}
               </select>
-              <span aria-hidden="true" style={{ position: 'absolute', insetInlineEnd: 8, display: 'flex', pointerEvents: 'none' }}>
-                <IconChevronDownOutlineRegular size={14} />
-              </span>
             </span>
           </label>
         </section>

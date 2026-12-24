@@ -51,6 +51,16 @@ declare module '@deepseek-ai/cordis' {
     /** Host Workspace business API and Remote namespace owner. */
     workspaceController: WorkspaceController
   }
+  interface Events {
+    /**
+     * Resolve a caller-scoped default Workspace directory before the Host's
+     * single-user Documents policy runs.
+     * @param fallback - empty when no caller scope supplies a directory.
+     * @param next - continue to the next directory provider.
+     * @mode waterfall
+     */
+    'api-workspace/default-directory'(fallback: string, next: () => Promise<string>): Promise<string>
+  }
 }
 
 /** Host service backing the generated `ctx.remote.workspace` namespace. */
@@ -104,6 +114,13 @@ export class WorkspaceController extends TypertRemoteService {
    */
   @Remote('initializeDefault')
   async initializeDefault(signal: AbortSignal): Promise<WorkspaceValue | undefined> {
+    const scoped = await this.ctx.waterfall(
+      'api-workspace/default-directory', '', () => Promise.resolve(''),
+    )
+    if (scoped !== '') {
+      const workspace = await this.ctx.workspaceRegistry.create(scoped)
+      return { workspace: workspaceView(workspace) }
+    }
     const workspace = await this.ctx.workspaceRegistry.initializeDefault(async () => {
       const timeout = AbortSignal.timeout(this.config.documentsLookupTimeoutMs)
       return await defaultWorkspaceDirectory(

@@ -15,7 +15,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { TLSSocket } from 'node:tls'
 import { dirname } from 'node:path'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -66,6 +66,12 @@ export interface AuthUser {
    * the signed-in user, so unlike {@link AuthUser.englishName} it can authorize.
    */
   employeeId?: string
+  /** Feishu staff number from `employee_no`, distinct from {@link AuthUser.employeeId} when both exist. */
+  employeeNo?: string
+  /** Department display names, joined when the account belongs to more than one. */
+  departmentName?: string
+  /** Custom department numbers, not `open_department_id`. */
+  departmentId?: string
   avatarUrl?: string
   /**
    * When this cookie was minted, in epoch milliseconds. The browser drops the
@@ -315,6 +321,24 @@ function identityOf(request: IncomingMessage): GateIdentity | undefined {
 }
 
 /**
+ * Reply OAuth may start on a device that scanned the settings QR and has no DSH
+ * identity cookie. A present cookie must still name the pending owner.
+ * @param request - login or callback request.
+ * @param channelId - Feishu channel that owns the pending grant.
+ * @param intent - pending reply authorization, if the UUID is still live.
+ * @returns whether this request may continue the reply authorization.
+ */
+function replyRequestAllowed(
+  request: IncomingMessage,
+  channelId: string,
+  intent: { matches(user: GateIdentity | undefined): boolean } | undefined,
+): boolean {
+  if (!intent) return false
+  const user = identityOf(request)
+  return user === undefined || (user.provider === channelId && intent.matches(user))
+}
+
+/**
  * Request identity seam: who each HTTP request or WebSocket upgrade names.
  * A Host that mounts no gate names nobody, which is the single-user answer.
  */
@@ -473,6 +497,7 @@ export class AuthIdentity extends Service {
   }
 
   private readonly personal = new Map<string, (request: unknown) => Promise<unknown>>()
+  private readonly directories = new Map<string, () => Promise<FeishuDirectory>>()
 
   /**
    * Bind one settings handler to an application-scoped OAuth identity.
@@ -528,6 +553,40 @@ export class AuthIdentity extends Service {
   }
 
   /**
+   * Bind one directory reader to an application-scoped OAuth identity.
+   * @param app - Feishu application.
+   * @param owner - verified open ID.
+   * @param read - lookup that uses the account's already granted directory access.
+   * @returns registration disposer.
+   */
+  registerDirectory(app: string, owner: string, read: () => Promise<FeishuDirectory>): () => void {
+    const key = JSON.stringify([app, owner])
+    if (this.directories.has(key)) throw new Error('Duplicate directory reader')
+    this.directories.set(key, read)
+    return () => {
+      if (this.directories.get(key) !== read) return
+      this.directories.delete(key)
+    }
+  }
+
+  /**
+   * Fill staff number and department for the personal settings page.
+   * Cookie claims stay unchanged when no reader is registered or the lookup is unavailable.
+   * @param user - identity already verified from the request cookie.
+   * @returns the same identity, with directory fields when the account's registered profile can read them.
+   */
+  async withDirectory(user: GateIdentity): Promise<GateIdentity> {
+    const read = user.appId ? this.directories.get(JSON.stringify([user.appId, user.userId])) : undefined
+    if (!read) return user
+    try {
+      return { ...user, ...await read() }
+    } catch (_directoryUnavailable) {
+      // Directory fields stay absent when the registered account profile cannot read them.
+      return user
+    }
+  }
+
+  /**
    * Identify the operator a header set signs for, for a caller that holds request
    * headers without a request: Connection admission names its Peer before any
    * HTTP request exists.
@@ -579,7 +638,7 @@ const OAUTH2_PRESETS = {
     authorizeUrl: 'https://accounts.feishu.cn/open-apis/authen/v1/authorize',
     tokenUrl: 'https://open.feishu.cn/open-apis/authen/v2/oauth/token',
     userinfoUrl: 'https://open.feishu.cn/open-apis/authen/v1/user_info',
-    scope: 'contact:user.base:readonly',
+    scope: 'contact:user.base:readonly contact:contact.base:readonly contact:user.employee_number:read contact:user.department:readonly contact:department.base:readonly',
     claims: { userId: 'open_id', displayName: 'name', englishName: 'en_name', employeeId: 'user_id', avatar: 'avatar_url' },
   },
   dingtalk: {
@@ -710,7 +769,14 @@ async function resolveAppSecret(ctx: Context, channel: ChannelConfig): Promise<s
   if (!resolved) throw new Error(`credential "${channel.appSecretRef}" is not configured`)
   return resolved.value
 }
-const replyScopes = ['search:message', 'im:message.p2p_msg:get_as_user', 'im:message.send_as_user']
+// Feishu user-identity reads need im:message:readonly; lark-cli search also validates reaction access.
+const replyScopes = [
+  'search:message',
+  'im:message:readonly',
+  'im:message.p2p_msg:get_as_user',
+  'im:message.send_as_user',
+  'im:message.reactions:read',
+]
 class OAuthFlows {
   readonly intents = new Map<string, {
     account: string
@@ -797,6 +863,13 @@ async function fetchUserInfo(preset: OAuth2Preset, token: string): Promise<Recor
   const nested = data.data
   if (nested && typeof nested === 'object' && !Array.isArray(nested)) return nested
   return data as Record<string, string>
+}
+
+/** Directory fields shown on the personal settings page. */
+export interface FeishuDirectory {
+  employeeNo?: string
+  departmentName?: string
+  departmentId?: string
 }
 
 function mapClaims(preset: OAuth2Preset, raw: Record<string, string>): AuthUser {
@@ -892,7 +965,7 @@ function beginLogin(oauth: OAuthFlows, channels: Record<string, ChannelConfig>, 
   }
   const { pendingStates, intents } = oauth
   const reply = new URL(req.url ?? '', 'http://x').searchParams.get('reply')
-  if (reply && (channel.preset !== 'feishu' || identityOf(req)?.provider !== channelId || !intents.get(reply)?.matches(identityOf(req)))) {
+  if (reply && (channel.preset !== 'feishu' || !replyRequestAllowed(req, channelId, intents.get(reply)))) {
     res.writeHead(403).end()
     return
   }
@@ -940,8 +1013,7 @@ async function callbackHandler(
   if (!code && state && parseCookies(req.headers).dsh_oauth_state === state) {
     const pending = pendingStates.get(state)
     if (pending?.reply && pending.channelId === channelId) {
-      const intent = intents.get(pending.reply)
-      if (intent?.matches(identityOf(req))) intent.cancel()
+      intents.get(pending.reply)?.cancel()
       pendingStates.delete(state)
       res.writeHead(403).end()
       return
@@ -965,7 +1037,7 @@ async function callbackHandler(
     return
   }
   pendingStates.delete(state)
-  if (pending.reply && !intents.get(pending.reply)?.matches(identityOf(req))) {
+  if (pending.reply && !replyRequestAllowed(req, channelId, intents.get(pending.reply))) {
     res.writeHead(403).end()
     return
   }
@@ -989,7 +1061,8 @@ async function callbackHandler(
     }
     if (pending.reply) {
       const intent = intents.get(pending.reply)
-      if (!intent?.matches(identityOf(req)) || !intent.matches({ ...user, role: resolveRole(user) })) {
+      const existing = identityOf(req)
+      if (!intent || (existing !== undefined && !intent.matches(existing)) || !intent.matches({ ...user, role: resolveRole(user) })) {
         intent?.cancel()
         res.writeHead(403).end()
         return
@@ -1003,8 +1076,8 @@ async function callbackHandler(
     // Hand the browser to /auth/complete on the authority and scheme it arrived
     // on, so a proxy, a LAN address, or a hostname never strands the return leg
     // on the configured address. The launch token stays out of this URL:
-    // /auth/complete reads it from the signing process, and a link that survives
-    // in a browser history or a proxy log therefore grants nothing.
+    // /auth/complete reads the advertised entry for this origin, and a callback
+    // link that survives in a browser history or a proxy log therefore grants nothing.
     const origin = requestOrigin(req) ?? new URL(pending.redirectUri).origin
     res.writeHead(303, {
       'cache-control': 'no-store',
@@ -1030,6 +1103,24 @@ async function callbackHandler(
 const INDEX_PATHS = new Set(['/', '/index.html'])
 
 /**
+ * Copy request headers without Origin or Fetch Metadata.
+ * An identity-provider return can keep those markers on later same-origin hops,
+ * and the browser-session cookie is `SameSite=Strict`, so Connection's
+ * cross-site refusal would otherwise hide a missing session as 403.
+ * @param headers - incoming Node request headers.
+ * @returns a shallow copy that still carries Host and Cookie.
+ */
+function hostFenceHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
+  const next = { ...headers }
+  delete next.origin
+  delete next['sec-fetch-site']
+  delete next['sec-fetch-mode']
+  delete next['sec-fetch-dest']
+  delete next['sec-fetch-user']
+  return next
+}
+
+/**
  * The tokenized entry URL for an index request the browser session cannot serve,
  * or `undefined` when the request may proceed.
  *
@@ -1041,13 +1132,16 @@ const INDEX_PATHS = new Set(['/', '/index.html'])
  * still current here, so the gate re-enters the root with it, and the exchange
  * mints a fresh cookie bound to the authority the request actually used.
  *
- * The exchange terminates: a browser that returns the identity cookie returned
- * by this gate also keeps the cookie minted one hop later for the same site, so
- * the next index request carries a session and is served.
+ * Admission uses Host and Cookie only: Origin and `sec-fetch-*` on this hop
+ * still describe the identity provider. A Host the fence rejects stays refused.
+ *
+ * The caller answers with a same-site document that navigates to that entry.
+ * A 302 would keep the identity-provider redirect chain, and the Strict
+ * browser-session cookie minted one hop later would still be withheld.
  * @param entryUrls - this process's advertised authenticated entry URLs.
  * @param connection - Host Connection, consulted for its own rejection reason.
  * @param req - identity-authenticated request for the application root.
- * @returns the absolute entry URL to redirect to, or `undefined` to delegate.
+ * @returns the absolute entry URL to open, or `undefined` to delegate.
  */
 function stalledEntryRedirect(
   entryUrls: readonly string[],
@@ -1056,7 +1150,9 @@ function stalledEntryRedirect(
 ): string | undefined {
   if (req.method !== 'GET' || !INDEX_PATHS.has(pathnameOf(req))) return undefined
   // Only a missing credential heals; an authority the Host fence rejects stays refused.
-  const admission = connection.admit({ headers: req.headers, method: req.method, url: req.url })
+  const admission = connection.admit({
+    headers: hostFenceHeaders(req.headers), method: req.method, url: req.url,
+  })
   if (!('rejection' in admission) || admission.rejection !== 401) return undefined
   const origin = requestOrigin(req)
   if (origin === undefined) return undefined
@@ -1120,7 +1216,13 @@ export const Config: z<Config> = z.object({
  * @param config - resolved gate configuration.
  */
 export function apply(ctx: Context, config: Config): void {
-  const channels: Record<string, ChannelConfig> = config.channels
+  const channels: Record<string, ChannelConfig> = Object.keys(config.channels).length ? config.channels : (() => {
+    const appId = process.env.OAUTH_APP_ID
+    const appSecret = process.env.OAUTH_APP_SECRET
+    const type = process.env.OAUTH_TYPE || (appId ? 'feishu' : undefined)
+    if (type !== 'feishu' || !appId || !appSecret) return config.channels
+    return { feishu: { preset: 'feishu', enabled: true, appId, appSecret, redirectUri: process.env.OAUTH_REDIRECT_URI || 'http://127.0.0.1:3080/auth/callback/feishu' } }
+  })()
   activeChannels = channels
   runtime = {
     adminUsers: config.adminUsers.map(s => s.trim().toLowerCase()).filter(Boolean),
@@ -1182,12 +1284,7 @@ export function apply(ctx: Context, config: Config): void {
       const entry = originForEntry === undefined ? undefined
         : stalledEntryRedirect(entryUrlsFor(originForEntry), sctx.connection, req)
       if (entry !== undefined) {
-        res.writeHead(302, {
-          'cache-control': 'no-store',
-          'location': entry,
-          'referrer-policy': 'no-referrer',
-        })
-        res.end()
+        writeSameSiteNavigation(res, entry)
         return Promise.resolve()
       }
       return next()
@@ -1217,17 +1314,18 @@ export function apply(ctx: Context, config: Config): void {
         const response = await handle(JSON.parse(body))
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response))
       } catch (error) {
-        sctx.logger.warn('Personal reply request failed: %s', error instanceof Error ? error.name : 'unknown')
+        sctx.logger.warn('Personal reply request failed: %s', error instanceof Error ? error.stack ?? error.message : 'unknown')
         res.writeHead(400).end()
       }
     } }))
 
     // /auth/me — return current user info from identity cookie.
-    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/me', handler: (req, res) => {
-      const user = identityOf(req)
-      if (!user) { res.writeHead(401); res.end('not authenticated'); return }
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/me', handler: async (req, res) => {
+      const signedIn = identityOf(req)
+      if (!signedIn) { res.writeHead(401); res.end('not authenticated'); return }
+      const body = await identity.withDirectory(signedIn)
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(JSON.stringify(user))
+      res.end(JSON.stringify(body))
     } }))
 
     // OAuth routes are the pre-login entry points; they must answer anonymous
@@ -1236,7 +1334,10 @@ export function apply(ctx: Context, config: Config): void {
     sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth', auth: 'anonymous', handler: (req, res) => { landingHandler(oauth, channels, req, res) } }))
     sctx.effect(() => sctx.webServer.register({ kind: 'prefix', path: '/auth/login', auth: 'anonymous', handler: (req, res) => { loginHandler(oauth, channels, req, res) } }))
     sctx.effect(() => sctx.webServer.register({ kind: 'prefix', path: '/auth/callback', auth: 'anonymous', handler: (req, res) => callbackHandler(sctx, oauth, channels, req, res) }))
-    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/complete', auth: 'anonymous', handler: (req, res) => { completeHandler(req, res) } }))
+    sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/complete', auth: 'anonymous', handler: (req, res) => {
+      const origin = requestOrigin(req)
+      completeHandler(req, res, origin === undefined ? [] : entryUrlsFor(origin))
+    } }))
     // /auth/logout — drop the identity cookie and go straight to the login page.
     sctx.effect(() => sctx.webServer.register({ kind: 'exact', path: '/auth/logout', auth: 'anonymous', handler: (req, res) => {
       clearIdentityCookie(req, res)
@@ -1247,25 +1348,51 @@ export function apply(ctx: Context, config: Config): void {
 }
 
 /**
+ * Escape a URL for an HTML attribute. Entry URLs come from this process, and
+ * the attribute still has to survive `&` in a query string.
+ * @param value - absolute or root-relative navigation target.
+ * @returns the attribute-safe text.
+ */
+function htmlAttribute(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
+}
+
+/**
+ * End the current redirect chain with a same-site document that opens `location`.
+ * Browsers withhold `SameSite=Strict` cookies on every hop of a chain that
+ * started at the identity provider, including the hop after the launch-token
+ * exchange. A document navigation from this origin is same-site, so the minted
+ * cookie is sent on the following index request.
+ * @param res - response to complete.
+ * @param location - absolute or root-relative URL to open.
+ */
+function writeSameSiteNavigation(res: ServerResponse, location: string): void {
+  res.writeHead(200, {
+    'cache-control': 'no-store',
+    'content-type': 'text/html; charset=utf-8',
+    'referrer-policy': 'no-referrer',
+  })
+  res.end(`<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${htmlAttribute(location)}"><script>location.replace(${JSON.stringify(location)})</script>`)
+}
+
+/**
  * GET /auth/complete — re-enter the application for a browser that already holds
  * the identity cookie. The OAuth callback lands here, and so does a reader who
  * kept an old bookmark; unsigned callers are sent back to `/auth`.
+ * The navigation target is this origin's advertised entry URL, which carries the
+ * process launch token so the Strict browser-session cookie can be minted even
+ * when the identity-provider return withheld it.
  * @param req - request naming the authority and scheme the browser used.
- * @param res - response to redirect.
+ * @param res - response to complete.
+ * @param entryUrls - authenticated entry URLs advertised for this origin.
  */
-function completeHandler(req: IncomingMessage, res: ServerResponse): void {
+function completeHandler(req: IncomingMessage, res: ServerResponse, entryUrls: readonly string[]): void {
   const origin = requestOrigin(req)
   if (identityOf(req) === undefined || origin === undefined) {
     res.writeHead(303, { 'cache-control': 'no-store', location: '/auth' })
     res.end()
     return
   }
-  // The identity cookie now answers the gate; the root re-enters through it and
-  // the stalled-entry heal mints the browser session when Connection needs one.
-  res.writeHead(303, {
-    'cache-control': 'no-store',
-    'location': '/',
-    'referrer-policy': 'no-referrer',
-  })
-  res.end()
+  const entry = entryUrls.find(url => new URL(url).origin === origin)
+  writeSameSiteNavigation(res, entry ?? '/')
 }

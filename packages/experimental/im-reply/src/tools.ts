@@ -12,9 +12,8 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import { join } from 'node:path'
 import * as SkillFilesystem from '@deepseek-ai/dsh-skill-filesystem'
 import { isModelInvocable } from '@deepseek-ai/dsh-skill'
-import { createWikiWriteTool } from '@deepseek-ai/dsh-tool-wiki-tools'
 import type { DraftQuestion } from './approval.ts'
-import { knowledgeTools, readPublished, searchSharedSpace } from './knowledge.ts'
+import { createWikiWriteTool, knowledgeTools, readPublished, searchSharedSpace } from './knowledge.ts'
 import { allowsPeer, denied, draftDigest, KEY_PREFIX, publishedFor, runSendGate, type ImReplyRuntime } from './runtime.ts'
 
 /** Model-facing parameters of {@link imReplyTool}: the two arguments the drafting turn supplies. */

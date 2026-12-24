@@ -8,7 +8,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ClientRequest, RpcId as RpcIdType } from './rpc.ts'
 import { clientRequestSchema } from './rpc-schema.ts'
 import { bridge } from './http-bridge.ts'
-import { isRemoteAuthority, isTrustedApiRequest } from './api-request-trust.ts'
+import { isRemoteAuthority, isTopLevelDocumentNavigation, isTrustedApiRequest, isTrustedRequestHost } from './api-request-trust.ts'
 import { API_PATH } from './api-path.ts'
 import { Peer } from './peer.ts'
 import type { ConnectionAuthentication } from './authentication.ts'
@@ -86,6 +86,10 @@ export class HostConnectionService extends Service implements HostConnectionHand
     this.allowsRemoteAuthorities = trustedHosts.some(isRemoteAuthority)
     ctx.on('webserver/authorize', (request, policy) => {
       const facts = { ...request, url: request.url.href }
+      if (policy === 'anonymous' && isTopLevelDocumentNavigation(facts)) {
+        if (!this.isTrustedHost(facts)) return { kind: 'deny', status: 403 }
+        return { kind: 'allow' }
+      }
       if (!this.isTrustedRequest(facts)) return { kind: 'deny', status: 403 }
       if (policy === 'anonymous') return { kind: 'allow' }
       const admission = this.authentication.authenticate(facts)
@@ -133,6 +137,12 @@ export class HostConnectionService extends Service implements HostConnectionHand
   private isTrustedRequest(request: ConnectionTrustRequest): boolean {
     const carrier = this.owner.get('webServer')
     return isTrustedApiRequest(request, this.trustedHosts, carrier?.host, carrier?.protocol ?? 'http:')
+  }
+
+  /** Check only the Host fence used by anonymous top-level document navigations. */
+  private isTrustedHost(request: ConnectionTrustRequest): boolean {
+    const carrier = this.owner.get('webServer')
+    return isTrustedRequestHost(request, this.trustedHosts, carrier?.host, carrier?.protocol ?? 'http:')
   }
 
   /**

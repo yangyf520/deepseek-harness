@@ -20,14 +20,18 @@ import {
 import { REMOTE_ACCESS_SNAPSHOT_KEY } from './snapshot.ts'
 import type {
   RemoteAccessAction,
+  RemoteAccessActionPattern,
   RemoteAccessDecision,
   RemoteAccessFrame,
   RemoteAccessGrant,
   RemoteAccessPolicy,
   RemoteAccessRequest,
+  RemoteAccessResourcePattern,
 } from './types.ts'
+import { ALL_ENDPOINTS, ALL_EVENTS, ALL_RESOURCES } from './types.ts'
 
 export type * from './types.ts'
+export { ALL_ENDPOINTS, ALL_EVENTS, ALL_RESOURCES } from './types.ts'
 export { REMOTE_ACCESS_SNAPSHOT_KEY } from './snapshot.ts'
 
 /** The opening frame of a snapshot generation. */
@@ -42,6 +46,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** The snapshot endpoint every Peer may read for itself. */
 const FOLLOW_ACTION: RemoteAccessAction = 'remoteAccess/follow'
+/** Marks an action as a forwarded event rather than a Remote endpoint. */
+const EVENT_PREFIX = 'event:'
 const ALLOW: RemoteAccessDecision = Object.freeze({ kind: 'allow' })
 const NO_ALLOW: RemoteAccessDecision = Object.freeze({ kind: 'deny', reason: 'no-allow' })
 const POLICY_FAILED: RemoteAccessDecision = Object.freeze({ kind: 'deny', reason: 'policy-failed' })
@@ -54,8 +60,9 @@ const OWNER_BASELINE: RemoteAccessBaseline = Object.freeze({ type: 'baseline', o
  * equal to its own binding's resource.
  */
 interface ErasedBinding {
-  readonly role: { readonly actions: readonly RemoteAccessAction[] }
-  readonly resource: RemoteAccessResource
+  readonly role: { readonly actions: readonly RemoteAccessActionPattern[] }
+  /** A concrete resource, or a kind whose instances the condition filters. */
+  readonly resource: { readonly kind: string; readonly id?: unknown }
   condition?(request: {
     readonly action: RemoteAccessAction
     readonly resource: RemoteAccessResource
@@ -319,7 +326,12 @@ export class RemoteAccessService extends TypertRemoteService {
   ): Evaluation {
     let refusal: Refusal | undefined
     for (const binding of bindings) {
-      if (!sameResource(binding.resource, resource) || !binding.role.actions.includes(action)) continue
+      // A binding on every resource answers endpoint actions only: an event names
+      // the resource it addresses and must match a concrete binding.
+      if (binding.resource.kind === ALL_RESOURCES.kind) {
+        if (action.startsWith(EVENT_PREFIX)) continue
+      } else if (!bindsResource(binding.resource, resource)) continue
+      if (!allowsAction(binding.role.actions, action)) continue
       if (binding.condition === undefined) return ALLOWED
       let decision: RemoteAccessDecision
       try {
@@ -350,7 +362,8 @@ export class RemoteAccessService extends TypertRemoteService {
    * One grant per bound resource, in first-binding order: the endpoint
    * actions of the resource's bindings that `decide()` would allow there
    * without call arguments. A resource with no such action gets no grant;
-   * event actions stay out of the snapshot.
+   * event actions stay out of the snapshot, and a wildcard role contributes
+   * `'*'` rather than an enumeration that would go stale.
    */
   private grantsFor(principal: Principal): readonly RemoteAccessGrant[] {
     const entry = this.policies.get(principal.kind)
@@ -358,19 +371,41 @@ export class RemoteAccessService extends TypertRemoteService {
     const bindings = this.bindingsOf(entry, principal, 'a snapshot')
     if (bindings === undefined) return []
     const grants: RemoteAccessGrant[] = []
-    const seen: RemoteAccessResource[] = []
+    const seen: RemoteAccessResourcePattern[] = []
+    // A kind-wide binding names no concrete resource, so it contributes no grant.
+    const anyActions = new Set<RemoteAccessAction>()
+    let anyWildcard = false
+    for (const binding of bindings) {
+      // A conditional binding answers one addressed resource, which a snapshot cannot name.
+      if (binding.resource.kind !== ALL_RESOURCES.kind || binding.condition !== undefined) continue
+      for (const action of binding.role.actions) {
+        if (action === ALL_ENDPOINTS) anyWildcard = true
+        else if (!action.startsWith(EVENT_PREFIX)) anyActions.add(action)
+      }
+    }
+    if (anyWildcard || anyActions.size > 0) {
+      const actions = anyWildcard ? [ALL_ENDPOINTS, ...[...anyActions].sort()] : [...anyActions].sort()
+      grants.push(Object.freeze({ resource: ALL_RESOURCES, actions: Object.freeze(actions) }))
+      seen.push(ALL_RESOURCES)
+    }
     for (const { resource } of bindings) {
-      if (seen.some(other => sameResource(other, resource))) continue
-      seen.push(resource)
+      // A kind-wide binding names no concrete resource, so it contributes no grant.
+      if (resource.kind !== 'global' && resource.id === undefined) continue
+      const concrete = resource as RemoteAccessResource
+      if (seen.some(other => sameResource(other, concrete))) continue
+      seen.push(concrete)
       const candidates = new Set<RemoteAccessAction>()
+      let wildcard = false
       for (const binding of bindings) {
-        if (!sameResource(binding.resource, resource)) continue
+        if (!sameResource(binding.resource, concrete)) continue
         for (const action of binding.role.actions) {
-          if (!action.startsWith('event:')) candidates.add(action)
+          if (action === ALL_ENDPOINTS) wildcard = true
+          else if (!action.startsWith(EVENT_PREFIX)) candidates.add(action)
         }
       }
-      const actions = [...candidates].filter(action => this.evaluate(entry, bindings, action, resource, undefined).kind === 'allow').sort()
-      if (actions.length > 0) grants.push(Object.freeze({ resource, actions: Object.freeze(actions) }))
+      const allowed = [...candidates].filter(action => this.evaluate(entry, bindings, action, concrete, undefined).kind === 'allow').sort()
+      const actions = wildcard ? [ALL_ENDPOINTS, ...allowed] : allowed
+      if (actions.length > 0) grants.push(Object.freeze({ resource: concrete, actions: Object.freeze(actions) }))
     }
     return grants
   }
@@ -409,8 +444,30 @@ function sameResource(
   return left.kind === right.kind && left.id === right.id
 }
 
+/** Whether a binding covers `resource`: one named instance, or every instance of its kind. */
+function bindsResource(
+  bound: { readonly kind: string; readonly id?: unknown },
+  resource: RemoteAccessResource,
+): boolean {
+  if (bound.kind !== resource.kind) return false
+  const id: unknown = Reflect.get(resource, 'id')
+  return bound.id === undefined || bound.id === id
+}
+
 function sameActions(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((action, index) => action === right[index])
+}
+
+/**
+ * Whether a role lists `action`. {@link ALL_ENDPOINTS} covers endpoints and
+ * {@link ALL_EVENTS} covers forwarded events; neither covers the other kind.
+ * @param patterns - every action the role lists.
+ * @param action - endpoint call or forwarded event being decided.
+ * @returns whether the role allows that action.
+ */
+function allowsAction(patterns: readonly RemoteAccessActionPattern[], action: RemoteAccessAction): boolean {
+  if (patterns.includes(action)) return true
+  return patterns.includes(action.startsWith(EVENT_PREFIX) ? ALL_EVENTS : ALL_ENDPOINTS)
 }
 
 function abortion(signal: AbortSignal): Promise<void> {

@@ -713,7 +713,6 @@
     { "path": "./packages/host/auth-gate" },
     { "path": "./packages/host/auth-tenant" },
     { "path": "./packages/tools/document-tools" },
-    { "path": "./packages/tools/wiki-tools" },
     { "path": "./apps/cli" },
     { "path": "./apps/plugin-market-generator" },
     { "path": "./packages/shared-texture/shared-texture/tsconfig.host.json" },

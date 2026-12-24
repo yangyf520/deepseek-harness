@@ -287,6 +287,18 @@ describe('im-reply safety', () => {
     expect(h.stopped).toEqual(['sess_a'])
   })
 
+  it('does not pause a peer when the latest deleted message belonged to the owner', async () => {
+    const h = harness()
+    await h.tables.whitelist.put('ou_alice', { openId: 'ou_alice', name: 'Alice' })
+    h.inbound.push(
+      dm({ messageId: 'om_peer', senderId: 'ou_alice', sequence: 1 }),
+      dm({ messageId: 'om_owner_deleted', senderId: 'ou_owner', sequence: 2, deleted: true, text: '' }),
+    )
+    await runTick(h.rt, signal)
+    expect(h.tables.paused.size).toBe(0)
+    expect(h.delivered).toEqual([])
+  })
+
   it('lets only the owner run /im-reply in the owner direct chat', async () => {
     const h = harness()
     const allowed = await handleImReplyMessage(
@@ -874,7 +886,7 @@ it('binds settings to the web identity, requires consent and retires pending rep
     provider: rt.provider, installed: () => true, executable: '', dispose: async () => {},
     readSection: rt.readSection, searchSpace: rt.searchSpace,
     approvalChat: async () => undefined, contacts: async () => [{ openId: 'ou_a', name: '甲' }],
-    login: () => login.promise, logout: async () => {},
+    directory: async () => ({}), login: () => login.promise, logout: async () => {},
   }
   await manage(rt, lark, 'cli_x', async () => {})
   expect(gate.replyFor('cli_x', 'ou_other')).toBeUndefined()
@@ -934,6 +946,57 @@ it('binds settings to the web identity, requires consent and retires pending rep
   await expect(handle({ action: 'search', query: '甲' })).rejects.toThrow('Sign in')
 })
 
+it('keeps replies off until required Feishu scopes verify, then resumes the enable request', async () => {
+  vi.stubEnv('DSH_MULTI_TENANT', 'false')
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const h = harness({ enabled: false })
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  ctx.provide('im', h.rt.ctx.im)
+  const gate = new AuthIdentity(ctx)
+  const rt: ImReplyRuntime = { ...h.rt, ctx }
+  let granted = false
+  vi.spyOn(rt.provider, 'authStatus').mockImplementation(async (_signal, feature) => {
+    if (granted) return { connected: true, openId: 'ou_owner', replies: true, userName: 'Alex' }
+    if (feature === 'identity') {
+      return { connected: true, openId: 'ou_owner', replies: false, missing: ['im:message.reactions:read'] }
+    }
+    return { connected: false, reason: 'unverified' }
+  })
+  await manage(rt, {
+    provider: rt.provider, installed: () => true, executable: '', dispose: async () => {},
+    readSection: rt.readSection, searchSpace: rt.searchSpace, approvalChat: async () => undefined, contacts: async () => [],
+    directory: async () => ({}), login: async () => { throw new Error('login ended') }, logout: async () => {},
+  }, 'cli_x', async () => {})
+  const handle = gate.replyFor('cli_x', 'ou_owner')
+  if (!handle) throw new Error('Missing settings')
+  expect(await handle({ action: 'enable' })).toMatchObject({ pending: true, enabled: true })
+  await vi.waitFor(async () => {
+    expect(await handle({ action: 'status' })).toMatchObject({
+      pending: false, enabled: false, failed: true, account: '',
+      issue: { reason: 'required', missing: ['im:message.reactions:read'] },
+    })
+  })
+  granted = true
+  expect(await handle({ action: 'poll' })).toMatchObject({
+    pending: false, enabled: true, failed: false, account: 'Alex',
+  })
+  await handle({ action: 'disable' })
+  granted = false
+  vi.spyOn(rt.provider, 'authStatus').mockImplementation(async (_signal, feature) => {
+    if (feature === 'identity') return { connected: true, openId: 'ou_other', replies: false }
+    return { connected: false, reason: 'unverified' }
+  })
+  expect(await handle({ action: 'status' })).toMatchObject({ account: '', issue: { reason: 'account', missing: [] } })
+  vi.spyOn(rt.provider, 'authStatus').mockImplementation(async (_signal, feature) => {
+    if (feature === 'identity') return { connected: true, openId: 'ou_owner', replies: false }
+    return { connected: false, reason: 'unverified' }
+  })
+  expect(await handle({ action: 'status' })).toMatchObject({
+    account: '', issue: { reason: 'required', missing: [] },
+  })
+})
+
 it('binds the verified owner without a message and waits for a writable approval route', async () => {
   vi.stubEnv('DSH_MULTI_TENANT', 'false')
   onTestFinished(() => { vi.unstubAllEnvs() })
@@ -956,7 +1019,7 @@ it('binds the verified owner without a message and waits for a writable approval
   await manage(rt, {
     provider: rt.provider, installed: () => true, executable: '', dispose: async () => {},
     readSection: rt.readSection, searchSpace: rt.searchSpace, approvalChat: lookup, contacts: async () => [],
-    login: async () => {}, logout: async () => {},
+    directory: async () => ({}), login: async () => {}, logout: async () => {},
   }, 'cli_x', async () => {})
   const handle = gate.replyFor('cli_x', 'ou_owner')!
   await handle({ action: 'scope', scope: 'selected', consent: true })
@@ -1017,7 +1080,7 @@ it('restores each approved account only in its own claimed cloud space and suspe
     await manage(rt, {
       provider: rt.provider, installed: () => true, executable: '', dispose: async () => {},
       readSection: rt.readSection, searchSpace: rt.searchSpace, approvalChat: async () => undefined, contacts: async () => [],
-      login: async () => {}, logout: async () => {},
+      directory: async () => ({}), login: async () => {}, logout: async () => {},
     }, 'cli_x', async (active) => { started.push(active.config.cwd) })
     expect(rt.config.cwd).toBe(cwd)
     expect(rt.config.ownerChatKey).toBe(owner === 'ou_a' ? 'lark:cli_x|oc_owner' : 'lark:cli_x|oc_ou_b')
@@ -1079,7 +1142,7 @@ it('enrolls signed cloud owners once, restores their settings and scopes Web kno
     }
     if (args[0] === 'api') return { stdout: JSON.stringify({ data: { open_id: owner, tenant_key: 'tenant' } }), stderr: '', exitCode: 0 }
     const user = { openId: wrongAccount ? 'ou_other' : owner, status: 'ready', available: true, verified: true,
-      scope: 'search:message im:message.p2p_msg:get_as_user im:message.send_as_user docx:document:readonly search:docs:read' }
+      scope: 'search:message im:message:readonly im:message.p2p_msg:get_as_user im:message.send_as_user im:message.reactions:read docx:document:readonly search:docs:read' }
     const document = { document_id: 'doc', revision_id: 1, content: 'answer ' + (owner === 'ou_a' ? 'A' : 'B') }
     const data = args[0] === 'docs' ? { data: { document } } : { appId: 'cli_x', identities: { user } }
     return { stdout: JSON.stringify(data), stderr: '', exitCode: 0 }

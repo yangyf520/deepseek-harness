@@ -103,14 +103,29 @@ function isBindAddressAuthority(hostUrl: URL, bindHost: string | undefined): boo
 }
 
 /**
- * Decide whether one request satisfies the deployment's source policy.
+ * Whether the request is a browser top-level document navigation.
+ * Identity-provider returns are cross-site GET navigations; they still have to
+ * pass the Host fence, but Origin and `sec-fetch-site` describe the provider,
+ * not this listener.
+ * @param request - Node HTTP or Fetch request facts.
+ * @returns true for GET or HEAD with navigate/document Fetch Metadata.
+ */
+export function isTopLevelDocumentNavigation(request: ConnectionTrustRequest): boolean {
+  const method = request.method?.toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD') return false
+  return header(request.headers, 'sec-fetch-mode') === 'navigate'
+    && header(request.headers, 'sec-fetch-dest') === 'document'
+}
+
+/**
+ * Decide whether the request Host is one this deployment serves.
  * @param request - Node HTTP or Fetch request facts (headers).
  * @param trustedHosts - non-loopback authorities this deployment serves: exact `host:port`, or port-less `host` matching any port.
  * @param bindHost - the listener's own bind IP literal, accepted on any port independently of `trustedHosts`.
  * @param protocol - listener protocol for default Host ports; HTTP when no Web carrier is mounted.
- * @returns true when the Host is ours (loopback, the bind address, or trusted) and any attached browser markers are same-origin.
+ * @returns true when Host is loopback, the bind address, or a trusted authority.
  */
-export function isTrustedApiRequest(
+export function isTrustedRequestHost(
   request: ConnectionTrustRequest,
   trustedHosts: readonly string[],
   bindHost?: string,
@@ -127,9 +142,26 @@ export function isTrustedApiRequest(
   if (host === undefined) return false
   const hostUrl = parseAuthority(host, protocol)
   if (hostUrl === undefined) return false
-  if (!isLoopbackHostname(hostUrl.hostname)
-    && !isTrustedAuthority(hostUrl, trustedHosts, protocol)
-    && !isBindAddressAuthority(hostUrl, bindHost)) return false
+  return isLoopbackHostname(hostUrl.hostname)
+    || isTrustedAuthority(hostUrl, trustedHosts, protocol)
+    || isBindAddressAuthority(hostUrl, bindHost)
+}
+
+/**
+ * Decide whether one request satisfies the deployment's source policy.
+ * @param request - Node HTTP or Fetch request facts (headers).
+ * @param trustedHosts - non-loopback authorities this deployment serves: exact `host:port`, or port-less `host` matching any port.
+ * @param bindHost - the listener's own bind IP literal, accepted on any port independently of `trustedHosts`.
+ * @param protocol - listener protocol for default Host ports; HTTP when no Web carrier is mounted.
+ * @returns true when the Host is ours (loopback, the bind address, or trusted) and any attached browser markers are same-origin.
+ */
+export function isTrustedApiRequest(
+  request: ConnectionTrustRequest,
+  trustedHosts: readonly string[],
+  bindHost?: string,
+  protocol: 'http:' | 'https:' = 'http:',
+): boolean {
+  if (!isTrustedRequestHost(request, trustedHosts, bindHost, protocol)) return false
   // Cross-site fence: modern browsers label the initiator relationship on
   // every fetch; an explicit cross-site marker is refused regardless of Origin.
   if (header(request.headers, 'sec-fetch-site') === 'cross-site') return false
@@ -139,7 +171,8 @@ export function isTrustedApiRequest(
   // literal "null" (sandboxed iframes, file: pages) is an opaque origin, refused.
   const origin = header(request.headers, 'origin')
   if (origin === undefined) return true
-  return isSameAuthorityOrigin(origin, host)
+  const host = header(request.headers, 'host')
+  return host !== undefined && isSameAuthorityOrigin(origin, host)
 }
 
 /**
@@ -164,5 +197,13 @@ function isSameAuthorityOrigin(origin: string, host: string): boolean {
       : undefined
   if (scheme === undefined) return false
   const hostUrl = parseAuthority(host, scheme)
-  return hostUrl !== undefined && originUrl.host === hostUrl.host
+  if (hostUrl === undefined) return false
+  if (originUrl.host === hostUrl.host) return true
+  // Local launches may advertise 127.0.0.1 while the browser reopens the
+  // page as localhost, or the reverse. Both names stay on the loopback
+  // interface, so treating them as the same local authority does not widen
+  // access to another machine. The port must still match.
+  return originUrl.port === hostUrl.port
+    && isLoopbackHostname(originUrl.hostname)
+    && isLoopbackHostname(hostUrl.hostname)
 }

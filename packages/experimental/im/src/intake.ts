@@ -75,6 +75,12 @@ export function hasUnreadForward(content: Element<'message'>): boolean {
   return content.children.some(carriesUnreadForward)
 }
 
+/** Whether a stored message can be quoted from the target chat. */
+export function isQuotedInChat(chat: ImChat, stored: ImMessage): boolean {
+  if (stored.chat.key === chat.key) return true
+  return chat.ref.type === 'thread' && chat.parent !== undefined && stored.chat.key === chat.parent && stored.key === chat.rootMessage
+}
+
 /** {@link hasUnreadForward} over one node, so a forward nested inside another one is found too. */
 function carriesUnreadForward(node: Element): boolean {
   return node.type === 'forward' ? node.children.length === 0 : node.children.some(carriesUnreadForward)

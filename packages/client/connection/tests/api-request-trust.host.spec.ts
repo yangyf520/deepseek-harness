@@ -1,7 +1,7 @@
 /** Behavior of the /api browser-trust fence (rebinding + cross-site defense). */
 
 import { describe, expect, it } from 'vitest'
-import { assertTrustedAuthority, isTrustedApiRequest } from '../src/api-request-trust.ts'
+import { assertTrustedAuthority, isTopLevelDocumentNavigation, isTrustedApiRequest, isTrustedRequestHost } from '../src/api-request-trust.ts'
 
 function request(headers: Record<string, string | undefined>): { headers: Record<string, string | undefined> } {
   return { headers }
@@ -112,6 +112,12 @@ describe('isTrustedApiRequest', () => {
     }), [])).toBe(true)
     // Origin-less browser shapes (same-origin GETs) still carry sec-fetch-site.
     expect(isTrustedApiRequest(request({ host: 'localhost:3080', 'sec-fetch-site': 'same-origin' }), [])).toBe(true)
+    // The local entry can be reopened with the other standard loopback name.
+    expect(isTrustedApiRequest(request({
+      host: '127.0.0.1:3080',
+      origin: 'http://localhost:3080',
+      'sec-fetch-site': 'same-origin',
+    }), [])).toBe(true)
   })
 
   it('reads Fetch Headers while preserving absent browser markers', () => {
@@ -157,5 +163,22 @@ describe('isTrustedApiRequest', () => {
     expect(isTrustedApiRequest(request({ ...markers, host: 'bad host' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '127.0.0.999' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '128.0.0.1' }), [])).toBe(false)
+  })
+
+  it('recognizes a top-level document navigation and keeps the Host fence for that shape', () => {
+    const navigation = {
+      method: 'GET',
+      headers: {
+        host: '127.0.0.1:3080',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+        'sec-fetch-site': 'cross-site',
+      },
+    }
+    expect(isTopLevelDocumentNavigation(navigation)).toBe(true)
+    expect(isTrustedRequestHost(navigation, [])).toBe(true)
+    expect(isTrustedApiRequest(navigation, [])).toBe(false)
+    expect(isTopLevelDocumentNavigation({ ...navigation, method: 'POST' })).toBe(false)
+    expect(isTrustedRequestHost({ ...navigation, headers: { ...navigation.headers, host: 'evil.example' } }, [])).toBe(false)
   })
 })

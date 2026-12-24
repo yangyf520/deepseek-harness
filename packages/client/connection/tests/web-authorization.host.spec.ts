@@ -42,6 +42,51 @@ it('checks anonymous route sources without authenticating their credentials', as
   expect(handler.mock.calls[0]?.[2]).toBeUndefined()
 })
 
+it('admits an anonymous top-level document navigation from a cross-site identity provider', async () => {
+  const { ctx, origin } = await mounted()
+  const handler = vi.fn<WebRoute['handler']>((_request, response) => { response.end('callback') })
+  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/auth/callback', auth: 'anonymous', handler }))
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    const request = httpRequest(`${origin}/auth/callback`, {
+      headers: {
+        'sec-fetch-site': 'cross-site',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+        origin: 'https://accounts.feishu.cn',
+      },
+    }, (response) => {
+      response.resume()
+      response.once('end', () => { resolve(response.statusCode) })
+    })
+    request.once('error', reject)
+    request.end()
+  })
+  expect(status).toBe(200)
+  expect(handler).toHaveBeenCalledOnce()
+})
+
+it('still refuses a cross-site document navigation to a protected route', async () => {
+  const { ctx, origin } = await mounted()
+  const handler = vi.fn<WebRoute['handler']>((_request, response) => { response.end('private') })
+  ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/private', handler }))
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    const request = httpRequest(`${origin}/private`, {
+      headers: {
+        'sec-fetch-site': 'cross-site',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+      },
+    }, (response) => {
+      response.resume()
+      response.once('end', () => { resolve(response.statusCode) })
+    })
+    request.once('error', reject)
+    request.end()
+  })
+  expect(status).toBe(403)
+  expect(handler).not.toHaveBeenCalled()
+})
+
 it('authenticates once and passes the selected Peer to shared and custom RPC routes', async () => {
   const { ctx, origin } = await mounted()
   const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })

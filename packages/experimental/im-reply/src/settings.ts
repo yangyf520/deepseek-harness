@@ -43,6 +43,7 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
   config.ownerChatKey = prefs.chat
   let flow: AbortController | undefined
   let flowEnables = false
+  let resumeEnable = false
   let link = ''
   let issue: Awaited<ReturnType<LarkHandle['login']>> | undefined
   let failed = false
@@ -54,11 +55,19 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
   rt.ownsSpace = () => root() === config.cwd
 
   async function verify(): Promise<boolean> {
-    const auth = await lark.provider.authStatus(signal, 'identity')
+    const auth = await lark.provider.authStatus(signal, 'replies')
     if (auth.connected && auth.contacts === false) issue = { reason: 'optional', missing: ['contact:user:search'] }
     if (auth.connected && auth.contacts && issue?.reason === 'optional') issue = undefined
     documents = auth.connected && auth.openId === owner && auth.documents === true
     account = auth.connected && auth.openId === owner && auth.replies !== false ? auth.userName || owner : ''
+    if (account && (issue?.reason === 'required' || issue?.reason === 'account')) issue = undefined
+    if (!account) {
+      const identity = await lark.provider.authStatus(signal, 'identity')
+      if (identity.connected && identity.openId !== owner) issue = { reason: 'account', missing: [] }
+      else if (identity.connected && identity.openId === owner && identity.replies === false) {
+        issue = { reason: 'required', missing: identity.missing ?? [] }
+      }
+    }
     if (!account || issue?.missing.includes('contact:user:search')) choices = []
     return Boolean(account)
   }
@@ -97,7 +106,7 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
       if (chats.size === 1) id = chats.values().next().value ?? ''
       else if (binding !== 'manual') {
         try {
-          id = await lark.approvalChat(connected.sid.slice(connected.platform.length + 1), signal) ?? ''
+          if (connected) id = await lark.approvalChat(connected.sid.slice(connected.platform.length + 1), signal) ?? ''
         } catch (error) {
           signal.throwIfAborted()
           ctx.logger.warn('im-reply: approval chat lookup failed: %s', error instanceof Error ? error.name : 'unknown')
@@ -131,34 +140,45 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
   function cancel(): void {
     flow?.abort()
     flow = undefined
+    resumeEnable = false
     link = ''
     issue = undefined
     failed = false
+  }
+
+  async function settleLogin(
+    current: AbortController,
+    enable: boolean,
+    feature: 'documents' | 'replies',
+    result: Awaited<ReturnType<LarkHandle['login']>>,
+  ): Promise<void> {
+    if (flow !== current) return
+    if (result) issue = result
+    const verified = await verify()
+    if (flow !== current) return
+    if (result && result.reason !== 'optional' && !verified) { failed = true; return }
+    if (feature === 'documents') {
+      failed = !documents
+      if (verified) await start()
+      return
+    }
+    if (!verified) { failed = true; return }
+    failed = false
+    resumeEnable = false
+    if (enable) {
+      await save({ ...prefs, enabled: true, since: Date.now() })
+      await start()
+    }
   }
 
   function login(enable: boolean, feature: 'documents' | 'replies' = 'replies'): void {
     const current = new AbortController()
     flow = current
     flowEnables = enable
+    resumeEnable = enable
     void lark.login((url) => { if (flow === current) link = url }, current.signal, feature)
-      .then(result => queue.run(async () => {
-        if (flow !== current) return
-        issue = result
-        if (result && result.reason !== 'optional') { failed = true; return }
-        const verified = await verify()
-        if (flow !== current) return
-        if (feature === 'documents') {
-          failed = !documents
-          if (verified) await start()
-          return
-        }
-        if (!verified) { failed = true; return }
-        if (enable) {
-          await save({ ...prefs, enabled: true, since: Date.now() })
-          await start()
-        }
-      }))
-      .catch(() => { if (flow === current) failed = true })
+      .then(result => queue.run(() => settleLogin(current, enable, feature, result)))
+      .catch(() => queue.run(() => settleLogin(current, enable, feature, undefined)))
       .finally(() => {
         if (flow === current) { flow = undefined; link = '' }
       })
@@ -230,10 +250,17 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
       } else if (command.action === 'add' && contact) excluded.push(contact)
       await save({ ...prefs, excluded: command.scope === 'except' ? excluded : prefs.excluded, since: Date.now() })
       await start()
-    } else if (!flow && !failed) {
+    } else if (!flow) {
       if (action === 'status' && !config.enabled) binding = 'offline'
-      if (!await verify() && config.enabled) await stop()
-      else await start()
+      const verified = await verify()
+      if (verified) {
+        failed = false
+        if (resumeEnable && !prefs.enabled) {
+          await save({ ...prefs, enabled: true, since: Date.now() })
+        }
+        resumeEnable = false
+        await start()
+      } else if (config.enabled) await stop()
     }
     const draftFailed = [...domain.table('pending').entries()].some(([id, peer]) => {
       const session = ctx.im.sessions.deliveredTo((rt.prefix ?? KEY_PREFIX) + peer.peerOu, id)
@@ -262,6 +289,9 @@ export async function manage(rt: ImReplyRuntime, lark: LarkHandle, app: string,
       return queue.run(stop)
     }, 'im-reply.suspend()')
     scoped.effect(() => identity.registerReply(app, owner, handle), 'im-reply.settings()')
+    scoped.effect(() => identity.registerDirectory(app, owner, () => lark.directory(
+      AbortSignal.any([signal, AbortSignal.timeout(config.commandTimeoutMs)]),
+    )), 'im-reply.directory()')
     const sync = () => queue.run(async () => {
       if (!prefs.enabled || signal.aborted) return
       if (!bot() || !root()) {

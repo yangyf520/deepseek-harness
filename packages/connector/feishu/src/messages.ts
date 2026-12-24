@@ -36,7 +36,16 @@ export interface SendResult {
 
 /** Only a verified user with a nonempty open ID can own a direct-message operation. */
 export type DmAuthStatus =
-  | { connected: true; openId: string; userName?: string; documents?: boolean; replies?: boolean; contacts?: boolean }
+  | {
+    connected: true
+    openId: string
+    userName?: string
+    documents?: boolean
+    replies?: boolean
+    contacts?: boolean
+    /** Required reply scopes absent from the current grant. Present only when `replies` is false. */
+    missing?: string[]
+  }
   | { connected: false; reason: 'unavailable' | 'unverified' }
 
 /** User-authorized Feishu private-message operations. */
@@ -80,8 +89,17 @@ function extractText(content: unknown): string {
     const text = parsed.text
     if (typeof text === 'string') return text
   }
-  return ''
+  const post = postSchema.safeParse(parsed)
+  if (!post.success) return ''
+  const lines = post.data.content.map(line => line.map(node => node.text ?? node.user_name ?? '').join(''))
+  return [post.data.title ?? '', ...lines].filter(line => line.trim()).join('\n')
 }
+
+/** OpenAPI rich-text `body.content`: an optional title and paragraphs of tagged nodes. */
+const postSchema = zod.object({
+  title: zod.string().optional(),
+  content: zod.array(zod.array(zod.looseObject({ text: zod.string().optional(), user_name: zod.string().optional() }))),
+})
 
 /** Render epoch ms as the ISO-8601-with-offset string lark-cli `--start` expects. */
 function formatSearchTime(ms: number): string {
@@ -133,9 +151,39 @@ const messagePage = zod.looseObject({
   has_more: zod.boolean().optional(),
   page_token: zod.string().nullish(),
   messages: zod.array(searchItemSchema).optional(),
+  message_ids: zod.array(zod.string()).optional(),
 })
 
 const searchSchema = messagePage.extend({ data: messagePage.optional(), ok: zod.literal(true).optional() })
+
+/** OpenAPI history and mget wrap messages in `data.items`; `body.content` holds the same JSON text as CLI `content`. */
+const openApiItemSchema = zod.looseObject({
+  message_id: zod.string().optional(),
+  chat_id: zod.string().optional(),
+  msg_type: zod.string().optional(),
+  create_time: zod.union([zod.string(), zod.number()]).optional(),
+  message_position: zod.union([zod.string(), zod.number()]).optional(),
+  deleted: zod.boolean().optional(),
+  sender: zod.looseObject({
+    id: zod.string().optional(),
+    sender_type: zod.string().optional(),
+    sender_name: zod.string().optional(),
+  }).optional(),
+  body: zod.looseObject({ content: zod.unknown().optional() }).optional(),
+  content: zod.unknown().optional(),
+})
+
+const openApiPageSchema = zod.looseObject({
+  code: zod.number().optional(),
+  data: zod.looseObject({
+    items: zod.array(openApiItemSchema).optional(),
+    messages: zod.array(searchItemSchema).optional(),
+    has_more: zod.boolean().optional(),
+    page_token: zod.string().nullish(),
+  }).optional(),
+  items: zod.array(openApiItemSchema).optional(),
+  messages: zod.array(searchItemSchema).optional(),
+})
 
 /** Envelope of `+messages-send` — the created message id when the send succeeded. */
 const sendSchema = zod.looseObject({
@@ -157,6 +205,22 @@ function attachmentKind(type: string | undefined, content: unknown): DmMessage['
     default:
       if (typeof content === 'string' && /\]\(img_|<(?:audio|video|file|folder|media|img)\b|"(?:image|file)_key"\s*:/iu.test(content)) return 'mixed'
       return undefined
+  }
+}
+
+/**
+ * Map one OpenAPI message onto the CLI search-item fields {@link normalize} reads.
+ * @param item - history or mget item from `/open-apis/im/v1/messages`.
+ * @returns the same message in the search-item fields used by private-message polling.
+ */
+function fromOpenApi(item: zod.infer<typeof openApiItemSchema>): zod.infer<typeof searchItemSchema> {
+  const content = item.content ?? item.body?.content
+  return {
+    message_id: item.message_id, chat_id: item.chat_id, msg_type: item.msg_type, create_time: item.create_time,
+    message_position: item.message_position, deleted: item.deleted, content,
+    sender: item.sender && {
+      id: item.sender.id, sender_type: item.sender.sender_type, name: item.sender.sender_name,
+    },
   }
 }
 
@@ -195,6 +259,13 @@ export interface LarkHandle {
   logout(signal: AbortSignal): Promise<void>
   /** Resolve only this account's direct chat with the connected app bot. */
   approvalChat(botOpenId: string, signal: AbortSignal): Promise<string | undefined>
+  /**
+   * Read the signed-in user's staff number and custom department numbers.
+   * Missing directory permission leaves the fields absent.
+   * @param signal - deadline for the contact and department reads.
+   * @returns directory fields the current user grant can read.
+   */
+  directory(signal: AbortSignal): Promise<{ employeeNo?: string; departmentName?: string; departmentId?: string }>
   contacts(query: string, signal: AbortSignal): Promise<{ openId: string; name: string }[]>
   /** Search one operator-selected Wiki space. Never fall back to the whole account. */
   searchSpace(space: string, query: string, signal: AbortSignal): Promise<{ title: string; summary: string }[]>
@@ -247,13 +318,20 @@ export function createLarkHandle(
   const personal = opts.personal
   let usingWeb = false
   const profile = personal ? ['--profile', personal.owner] : []
-  const replies = ['search:message', 'im:message.p2p_msg:get_as_user', 'im:message.send_as_user']
+  // Feishu user-identity message reads require im:message:readonly plus the p2p scope.
+  // lark-cli search still validates reaction access even when `--no-reactions` is set.
+  // History and mget shortcuts also demand group-message access, so private reads use the OpenAPI instead.
+  const replies = ['search:message', 'im:message:readonly', 'im:message.p2p_msg:get_as_user', 'im:message.send_as_user', 'im:message.reactions:read']
   const documents = ['docx:document:readonly', 'search:docs:read']
-  const contacts = ['contact:user:search', 'im:chat:read', 'contact:user.basic_profile:readonly']
+  const contacts = [
+    'contact:user:search', 'im:chat:read', 'contact:user.basic_profile:readonly',
+    'contact:contact.base:readonly', 'contact:user.employee_number:read',
+    'contact:user.department:readonly', 'contact:department.base:readonly',
+  ]
 
   /** Run one command and parse its JSON stdout; errors omit arguments and private content. */
   async function runJson(args: readonly string[], signal: AbortSignal): Promise<unknown> {
-    const userCommand = personal && (args[0] === 'im' || args[0] === 'contact')
+    const userCommand = personal && (args[0] === 'im' || args[0] === 'contact' || args[0] === 'api')
     const token = userCommand ? await web()?.token() : undefined
     if (token) usingWeb = true
     if (userCommand && usingWeb && !token) throw new Error('Feishu Web authorization unavailable')
@@ -267,6 +345,27 @@ export function createLarkHandle(
       throw new Error(`Feishu ${args[1]} exited ${String(result.exitCode ?? 'a signal')}`)
     }
     return parseJson(args.slice(0, 2), result.stdout)
+  }
+
+  /**
+   * Load private-message details when search returns only IDs.
+   * @param ids - message IDs from an ID-only search page.
+   * @param signal - deadline shared with the surrounding search.
+   * @returns search items for those IDs.
+   */
+  async function loadMessages(ids: readonly string[], signal: AbortSignal): Promise<zod.infer<typeof searchItemSchema>[]> {
+    if (ids.length === 0) return []
+    const parsed = openApiPageSchema.parse(await runJson(
+      ['api', 'GET', '/open-apis/im/v1/messages/mget', '--as', 'user', '--params', JSON.stringify({
+        message_ids: [...ids], user_id_type: 'open_id',
+      }), '--format', 'json'],
+      signal,
+    ))
+    if (parsed.code !== undefined && parsed.code !== 0) throw new Error('Missing Feishu search results')
+    const items = parsed.data?.messages ?? parsed.messages
+      ?? (parsed.data?.items ?? parsed.items)?.map(fromOpenApi)
+    if (!items) throw new Error('Missing Feishu search results')
+    return items
   }
 
   const provider: DmProvider = {
@@ -288,8 +387,12 @@ export function createLarkHandle(
         const request = token ? [...args, '--page-token', token] : args
         const parsed = searchSchema.parse(await runJson(request, scan))
         scan.throwIfAborted()
-        const items = parsed.data?.messages ?? parsed.messages
-        if (!items) throw new Error('Missing Feishu search results')
+        let items = parsed.data?.messages ?? parsed.messages
+        if (!items) {
+          const ids = parsed.data?.message_ids ?? parsed.message_ids
+          if (!ids) throw new Error('Missing Feishu search results')
+          items = await loadMessages(ids, scan)
+        }
         for (const item of items) {
           const message = normalize(item)
           if (!message) throw new Error('Invalid Feishu search result')
@@ -305,12 +408,16 @@ export function createLarkHandle(
       }
     },
     async history(chatId, limit, signal) {
-      const parsed = searchSchema.parse(await runJson(
-        ['im', '+chat-messages-list', '--as', 'user', '--chat-id', chatId,
-          '--order', 'desc', '--no-reactions', '--page-size', String(limit), '--format', 'json'],
+      const parsed = openApiPageSchema.parse(await runJson(
+        ['api', 'GET', '/open-apis/im/v1/messages', '--as', 'user', '--params', JSON.stringify({
+          container_id_type: 'chat', container_id: chatId, page_size: limit,
+          sort_type: 'ByCreateTimeDesc', user_id_type: 'open_id',
+        }), '--format', 'json'],
         signal,
       ))
+      if (parsed.code !== undefined && parsed.code !== 0) throw new Error('Missing Feishu chat history')
       const items = parsed.data?.messages ?? parsed.messages
+        ?? (parsed.data?.items ?? parsed.items)?.map(fromOpenApi)
       if (!items) throw new Error('Missing Feishu chat history')
       return items.slice(0, limit).map((item) => {
         const message = normalize({ ...item, chat_id: item.chat_id ?? chatId })
@@ -353,7 +460,7 @@ export function createLarkHandle(
       const scopes = new Set(user.scope?.split(/[\s,]+/u))
       const hasDocs = documents.every(scope => scopes.has(scope))
       const hasReplies = replies.every(scope => scopes.has(scope))
-      if (personal && ((feature === 'documents' && !hasDocs) || (feature === 'replies' && !hasReplies))) {
+      if ((feature === 'documents' && !hasDocs) || (feature === 'replies' && !hasReplies)) {
         return { connected: false, reason: 'unverified' }
       }
       if (personal && opts.tenant) {
@@ -366,6 +473,7 @@ export function createLarkHandle(
       return {
         connected: true, openId: user.openId,
         ...personal && { documents: hasDocs, replies: hasReplies },
+        ...personal && !hasReplies ? { missing: replies.filter(scope => !scopes.has(scope)) } : {},
         ...user.userName === undefined ? {} : { userName: user.userName },
       }
     },
@@ -389,8 +497,8 @@ export function createLarkHandle(
       return
     }
     const missing = NotConfigured.safeParse(parseJson(['auth', 'status'], status.stderr || status.stdout))
-    const secret = process.env.DSH_FEISHU_APP_SECRET
-    if (!missing.success || opts.binDir || !secret || process.env.DSH_FEISHU_APP_ID !== personal.appId) {
+    const secret = process.env.OAUTH_APP_SECRET
+    if (!missing.success || opts.binDir || !secret || process.env.OAUTH_APP_ID !== personal.appId) {
       throw new Error('Feishu profile unavailable')
     }
     const init = await runner.run(['config', 'init', '--name', personal.owner, '--app-id', personal.appId,
@@ -402,8 +510,7 @@ export function createLarkHandle(
     provider,
     async login(offer, signal, feature = 'replies') {
       if (!personal) throw new Error('Missing personal profile')
-      const grant = feature === 'replies' && web()
-      if (grant) return grant.login(offer, signal)
+      if (feature === 'replies' && !await web()?.token().catch(() => undefined)) usingWeb = false
       await prepare(signal)
       const current = await provider.authStatus(signal, 'identity')
       if (current.connected && current[feature]) return
@@ -453,6 +560,45 @@ export function createLarkHandle(
       if (!pair) return undefined
       const participants = [pair.chatter_id1, pair.chatter_id2]
       return participants.includes(botOpenId) && participants.includes(personal.owner) ? pair.chat_id : undefined
+    },
+    async directory(signal) {
+      if (!personal) return {}
+      const text = (value: unknown) => typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+      const envelope = zod.object({
+        ok: zod.boolean().optional(), code: zod.number().optional(),
+        data: zod.object({
+          user: zod.object({
+            employee_no: zod.string().optional(), department_ids: zod.array(zod.string()).optional(),
+          }).optional(),
+          department: zod.object({ name: zod.string().optional(), department_id: zod.string().optional() }).optional(),
+        }).optional(),
+      })
+      try {
+        const user = envelope.parse(await runJson(['api', 'GET', `/open-apis/contact/v3/users/${personal.owner}`, '--as', 'user',
+          '--params', JSON.stringify({ user_id_type: 'open_id', department_id_type: 'department_id' }), '--format', 'json'], signal))
+        if (user.ok === false || (user.code !== undefined && user.code !== 0) || !user.data?.user) return {}
+        const directory: { employeeNo?: string; departmentName?: string; departmentId?: string } = {}
+        const employeeNo = text(user.data.user.employee_no)
+        if (employeeNo) directory.employeeNo = employeeNo
+        const names: string[] = []
+        const numbers: string[] = []
+        for (const id of user.data.user.department_ids ?? []) {
+          if (!id) continue
+          const dept = envelope.parse(await runJson(['api', 'GET', `/open-apis/contact/v3/departments/${encodeURIComponent(id)}`, '--as', 'user',
+            '--params', JSON.stringify({ department_id_type: 'department_id' }), '--format', 'json'], signal))
+          if (dept.ok === false || (dept.code !== undefined && dept.code !== 0) || !dept.data?.department) continue
+          const name = text(dept.data.department.name)
+          const number = text(dept.data.department.department_id)
+          if (name) names.push(name)
+          if (number) numbers.push(number)
+        }
+        if (names.length) directory.departmentName = names.join('、')
+        if (numbers.length) directory.departmentId = numbers.join('、')
+        return directory
+      } catch {
+        // Directory fields stay absent when the signed-in profile cannot read contact data.
+        return {}
+      }
     },
     async contacts(query, signal) {
       const raw = await runJson(['contact', '+search-user', '--as', 'user', '--query=' + query, '--format', 'json'], signal)

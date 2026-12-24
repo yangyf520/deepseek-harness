@@ -35,6 +35,8 @@ Choose it when one owner wants drafted replies to selected colleagues' private m
 
 The shipped bundle loads the row with polling off. An operator patch loads the `feishu` connector so lark-cli can log in as the owner, and sets `enabled: true`. Standalone mode also needs `ownerChatKey`. Tenant mode resolves the owner chat from the authenticated tenant.
 
+Private-message authorization requires `search:message`, `im:message:readonly`, `im:message.p2p_msg:get_as_user`, `im:message.send_as_user`, and `im:message.reactions:read`. Contact search is optional.
+
 ```yaml
 - id: im-reply
   name: '@deepseek-ai/dsh-im-reply'
@@ -67,7 +69,7 @@ The shipped bundle loads the row with polling off. An operator patch loads the `
 | `commandTimeoutMs` | `30000` | Deadline of one lark-cli command |
 | `larkBinDir` | connector `bin` | Override when lark-cli is not the connector-managed executable |
 
-The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-im-reply) is the exhaustive source for every accepted field.
+The [plugin configuration schema](src/runtime.ts) lists every accepted field.
 
 ### Owner commands
 

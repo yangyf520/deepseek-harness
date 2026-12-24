@@ -25,7 +25,7 @@ import { ImFormatter } from './format.ts'
 import { ImAgentHost } from './hosting.ts'
 import { mountMonitor } from './personal-monitor.ts'
 import { ImDispatcher, PersonalDispatch } from './dispatcher.ts'
-import { ImIntake, admit, draftOf, hasUnreadForward, readWithin } from './intake.ts'
+import { ImIntake, admit, draftOf, hasUnreadForward, readWithin, admitsChat } from './intake.ts'
 import { ImMediaStore } from './media.ts'
 import { ImOutputRegistry } from './outputs.ts'
 import { ImSender } from './send.ts'
@@ -93,7 +93,9 @@ export class ImService extends Service implements ImApi {
    */
   private readonly home: Context
   private readonly personal: PersonalDispatch
-  private readonly sources = new Map<string, ImSourceConfig>()
+  /** Configured admission rules, as the output renderers list them. */
+  readonly sources = { list: (): ImSourceConfig[] => [...this.configured.values()] }
+  private readonly configured = new Map<string, ImSourceConfig>()
   private timer: ReturnType<typeof setInterval> | undefined
   private closing = false
 
@@ -101,10 +103,10 @@ export class ImService extends Service implements ImApi {
     super(ctx, 'im')
     this.home = ctx
     for (const source of config.sources) {
-      if (!source.id.trim() || !source.bot.trim() || this.sources.has(source.id)) {
+      if (!source.id.trim() || !source.bot.trim() || this.configured.has(source.id)) {
         throw new ImError('configuration', 'IM sources require unique nonempty ids and a nonempty bot id.')
       }
-      this.sources.set(source.id, source)
+      this.configured.set(source.id, source)
     }
     this.store = new ImStore(ctx, config)
     this.history = this.store
@@ -119,6 +121,7 @@ export class ImService extends Service implements ImApi {
       store: this.store,
       sessions: this.sessions,
       announced: key => this.intake.announced(key),
+      admittingSource: (bot, ref) => this.sources.list().find(source => admitsChat(source, bot, ref)),
       onResult: (bot, result) => { if (this.closing) this.recordOutbound(bot, result) },
     })
     this.personal = new PersonalDispatch(config, this.sessions)
@@ -284,7 +287,7 @@ export class ImService extends Service implements ImApi {
    * @returns the source, or undefined when no source carries that id.
    */
   source(id: string): ImSourceConfig | undefined {
-    return this.sources.get(id)
+    return this.configured.get(id)
   }
 
   /**
@@ -368,7 +371,7 @@ export class ImService extends Service implements ImApi {
     if (message.chat.id !== record.ref.id) {
       throw new ImError('access', `Message ${id} belongs to chat ${message.chat.id}, not ${record.ref.id}.`)
     }
-    const source = admit([...this.sources.values()], bot.id, message)
+    const source = admit([...this.configured.values()], bot.id, message)
     if (source === undefined) throw new ImError('access', `Message ${id} of chat ${chat} is admitted by no source.`)
     const draft = draftOf(bot, message, source, 'platform')
     if (inputBytes(draft) > this.config.maxInputBytes) {
@@ -427,7 +430,7 @@ export class ImService extends Service implements ImApi {
   status(): ImStatus {
     return {
       bots: this.home.bots.map(bot => ({ id: bot.id, platform: bot.platform, sid: bot.sid, status: bot.status })),
-      sources: [...this.sources.values()],
+      sources: [...this.configured.values()],
       sessions: this.sessions.list(),
       pendingDeliveries: this.sessions.pendingDeliveries(),
       pendingMessages: this.store.pending().length,

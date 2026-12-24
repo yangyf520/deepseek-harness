@@ -1986,7 +1986,7 @@ export interface Config {
 }
 
 export const Config: z<Config> = z.object({
-  sessionQuery: SqliteSessionQueryEngine.Config,
+  sessionQuery: SqliteSessionQueryEngine.Config.default({ path: ':memory:', openAt: 'never' }),
   fs: SandboxedFileSystem.Config,
   directoryPicker: BrowseDirectoryPicker.Config,
 })

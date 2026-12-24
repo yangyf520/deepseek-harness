@@ -73,7 +73,10 @@ export async function apply(ctx: Context, config: ImReplyConfig): Promise<void> 
   }
   const configuredAppId = /^lark:(cli_[a-zA-Z0-9_-]+)\|auto$/u.exec(config.ownerChatKey)?.[1]
   const detectedAppId = ctx.im.status().bots.find(bot => bot.id.startsWith('lark:cli_'))?.id.match(/^lark:(cli_[a-zA-Z0-9_-]+)\|/u)?.[1]
-  const appId = configuredAppId ?? detectedAppId
+  // The Web OAuth flow can provide user grants without loading the Feishu bot
+  // connector. Reuse the configured OAuth app id in that mode so the tenant
+  // account can mount from auth-gate's replyGrant.
+  const appId = configuredAppId ?? detectedAppId ?? process.env.OAUTH_APP_ID
   const local = process.env.DSH_MULTI_TENANT === 'false'
   const selfService = config.webOwners.length === 1 && config.webOwners[0] === '*'
   if (!appId || !config.enabled || (local && (selfService || config.webOwners.length > 1))

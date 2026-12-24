@@ -428,7 +428,8 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
   if (message.createTimeMs < (rt.preferences?.since ?? 0) || !allowsPeer(rt, peerOu) || pauseActive(domain.table('paused').get(peerOu), Date.now())) return
   const pending = domain.table('pending')
   const id = message.messageId
-  if (message.deleted) return pausePeer(rt, peerOu, 'recalled')
+  const fromPeer = message.senderId === peerOu && message.senderType === 'user'
+  if (fromPeer && message.deleted) return pausePeer(rt, peerOu, 'recalled')
   const existing = pending.get(id)
   if (existing && existing.sourceDigest !== draftDigest(message.text)) {
     await stopPeerWork(rt, peerOu)
@@ -437,7 +438,8 @@ async function syncPeer(rt: ImReplyRuntime, peerOu: string, chatId: string, sign
   }
   const superseded = [...pending.entries()].some(([key, row]) => row.peerOu === peerOu && key !== id)
   if (superseded) await stopPeerWork(rt, peerOu)
-  if (message.senderId !== peerOu || message.senderType !== 'user' || (!message.attachment && !message.text.trim())) return
+  if (!fromPeer) return
+  if (!message.attachment && !message.text.trim()) return
   const key = (rt.prefix ?? KEY_PREFIX) + peerOu
   const sessions = rt.ctx.im.sessions
   if (sessions.deliveredTo(key, id) !== undefined || domain.table('sent').get(id)) return

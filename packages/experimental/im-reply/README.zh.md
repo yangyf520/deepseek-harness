@@ -41,6 +41,8 @@ kind: "package-reference"
 
 随附组合包加载该条目但保持轮询关闭。运维补丁加载 `feishu` 连接器以便 lark-cli 以主人身份登录，并设置 `enabled: true`。单租户模式还需要 `ownerChatKey`。多租户模式从已登录租户解析主人会话。
 
+私信代答必须获得 `search:message`、`im:message:readonly`、`im:message.p2p_msg:get_as_user`、`im:message.send_as_user` 和 `im:message.reactions:read`。联系人搜索权限可选。
+
 ```yaml
 - id: im-reply
   name: '@deepseek-ai/dsh-im-reply'
@@ -49,7 +51,7 @@ kind: "package-reference"
     enabled: true
     ownerChatKey: lark:cli_example|oc_owner
     cwd: /absolute/workspace
-    # provider/model 可省略，省略时继承系统设置中的默认模型
+    # Omit provider/model to inherit the system default model
     provider: deepseek-official
     model: deepseek-flash
 ```
